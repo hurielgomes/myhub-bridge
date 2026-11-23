@@ -1,6 +1,7 @@
-"""Grava respostas e extrai blocos de código sem executar conteúdo gerado."""
+"""Grava respostas e normaliza artefatos sem executar conteúdo gerado."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -9,11 +10,11 @@ from pathlib import Path
 from typing import Any
 
 EXTENSIONS = {
-    "json": ".json", "svg": ".svg", "xml": ".xml", "html": ".html",
+    "json": ".json", "jsonc": ".json", "svg": ".svg", "xml": ".xml", "html": ".html",
     "css": ".css", "javascript": ".js", "js": ".js", "typescript": ".ts",
     "ts": ".ts", "python": ".py", "py": ".py", "bash": ".sh", "sh": ".sh",
     "bat": ".bat", "powershell": ".ps1", "ps1": ".ps1", "markdown": ".md",
-    "md": ".md", "yaml": ".yaml", "yml": ".yml", "text": ".txt", "txt": ".txt",
+    "md": ".md", "yaml": ".yaml", "yml": ".yaml", "text": ".txt", "txt": ".txt",
 }
 
 
@@ -23,33 +24,108 @@ def safe_filename(name: str, fallback: str) -> str:
     return name[:120] or fallback
 
 
+def _svg_filename_from_content(content: str) -> str:
+    try:
+        root = ET.fromstring(content.strip())
+        if root.tag.rsplit("}", 1)[-1].lower() == "svg":
+            internal_id = str(root.attrib.get("id") or "").strip()
+            if internal_id:
+                internal_id = re.sub(r"[^\w.-]+", "_", internal_id, flags=re.UNICODE).strip("._-")
+                return internal_id[:110] + ".svg" if internal_id else ""
+    except Exception:
+        pass
+    return ""
+
+
 def _filename_from_block(block: dict[str, Any], index: int, language: str) -> str:
-    explicit = block.get("filename")
+    explicit = str(block.get("filename") or "").strip()
     content = str(block.get("content", ""))
     if not explicit:
         match = re.search(r"(?im)^\s*(?:#|//|<!--)\s*(?:filename|file|arquivo)\s*:\s*([^\r\n>]+)", content[:500])
         if match:
             explicit = match.group(1).strip()
+    if not explicit and language.lower() == "svg":
+        explicit = _svg_filename_from_content(content)
     ext = EXTENSIONS.get(language.lower(), ".txt")
-    return safe_filename(explicit or f"artefato_{index:02d}{ext}", f"artefato_{index:02d}.txt")
+    fallback = f"artefato_{index:02d}{ext}"
+    filename = safe_filename(explicit or fallback, fallback)
+    if not Path(filename).suffix:
+        filename += ext
+    return filename
 
+
+def _content_digest(content: str, language: str, filename: str) -> str:
+    """Hash canônico: elimina diferenças de formatação entre preview e code block."""
+    normalized = str(content or "").strip()
+    if str(language).lower() == "svg" or Path(filename).suffix.lower() == ".svg":
+        try:
+            normalized = ET.canonicalize(xml_data=normalized, strip_text=True)
+        except Exception:
+            pass
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _validate_content(content: str, language: str, filename: str) -> tuple[bool | None, str, str]:
+    """Valida conteúdo antes de gravar e normaliza extensão pelo conteúdo real."""
+    lang = str(language or "text").lower()
+    suffix = Path(filename).suffix.lower()
+    stripped = str(content or "").strip()
+    if not stripped:
+        return False, "conteúdo vazio", suffix or EXTENSIONS.get(lang, ".txt")
+
+    # Detecta SVG mesmo quando o modelo não rotulou corretamente o bloco.
+    if lang == "svg" or suffix == ".svg" or re.search(r"<svg\b", stripped[:20000], re.I):
+        try:
+            root = ET.fromstring(stripped)
+            if root.tag.rsplit("}", 1)[-1].lower() != "svg":
+                raise ValueError("a raiz XML não é <svg>")
+            return True, "XML/SVG bem-formado; renderização não testada", ".svg"
+        except Exception as exc:
+            return False, f"SVG/XML inválido ou incompleto: {exc}", ".svg"
+
+    if lang in {"json", "jsonc"} or suffix == ".json":
+        try:
+            value = json.loads(stripped)
+            if not isinstance(value, (dict, list)):
+                raise ValueError("JSON não contém objeto ou lista")
+            return True, "JSON válido", ".json"
+        except Exception as exc:
+            return False, f"JSON inválido ou incompleto: {exc}", ".json"
+
+    if lang in {"python", "py"} or suffix == ".py":
+        return None, "código Python salvo como dado; não executado", ".py"
+    return None, "não foi aplicada validação específica", suffix or EXTENSIONS.get(lang, ".txt")
+
+
+
+def _extract_json_sidecar(text: str) -> str | None:
+    """Extrai JSON de animação solto após o SVG, sem exigir bloco de código.
+
+    Só aceita objetos com chaves típicas do sidecar M1 para evitar salvar
+    exemplos JSON ou trechos incidentais da conversa como artefatos.
+    """
+    source = str(text or "")
+    marker = source.lower().rfind("</svg>")
+    tail = source[marker + len("</svg>"):] if marker >= 0 else source
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(tail):
+        if char != "{":
+            continue
+        try:
+            value, _end = decoder.raw_decode(tail[index:])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        keys = {str(key).strip().lower() for key in value}
+        if keys.intersection({"partes", "animacoes", "animações", "pose_base", "camadas"}):
+            return json.dumps(value, ensure_ascii=False, indent=2)
+    return None
 
 def validate_artifact(path: Path, language: str) -> dict[str, Any]:
-    result: dict[str, Any] = {"valid": None, "validation": "não aplicável"}
-    try:
-        if language.lower() == "json" or path.suffix.lower() == ".json":
-            json.loads(path.read_text(encoding="utf-8-sig"))
-            result.update(valid=True, validation="JSON válido")
-        elif language.lower() == "svg" or path.suffix.lower() == ".svg":
-            root = ET.parse(path).getroot()
-            if root.tag.rsplit("}", 1)[-1].lower() != "svg":
-                raise ValueError("A raiz XML não é <svg>.")
-            result.update(valid=True, validation="XML/SVG bem-formado; renderização não testada")
-        elif language.lower() in {"python", "py"} or path.suffix.lower() == ".py":
-            result.update(valid=None, validation="código Python salvo, não executado por segurança")
-    except Exception as exc:
-        result.update(valid=False, validation=f"Falha na validação: {exc}")
-    return result
+    content = path.read_text(encoding="utf-8-sig")
+    valid, validation, extension = _validate_content(content, language, path.name)
+    return {"valid": valid, "validation": validation, "extension": extension}
 
 
 def save_result(output_dir: Path, request: dict[str, Any], capture: dict[str, Any],
@@ -62,67 +138,121 @@ def save_result(output_dir: Path, request: dict[str, Any], capture: dict[str, An
     response_text = str(capture.get("text", "")).strip()
     (output_dir / "response.txt").write_text(response_text + "\n", encoding="utf-8")
 
-    artifacts: list[dict[str, Any]] = []
-    used_names: set[str] = set()
-    for index, original in enumerate(capture.get("code_blocks", []), start=1):
+    # Primeiro carrega todos os candidatos na memória. Os arquivos temporários de
+    # preview/download também podem estar dentro de artifacts/, que será normalizada.
+    candidates: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    for index, original in enumerate(capture.get("code_blocks", []) or [], start=1):
         block = dict(original)
         language = str(block.get("language") or "text").lower()
+        content = str(block.get("content", "")).strip()
         filename = _filename_from_block(block, index, language)
-        stem, suffix = Path(filename).stem, Path(filename).suffix
-        candidate = filename
-        counter = 2
-        while candidate.lower() in used_names:
-            candidate = f"{stem}_{counter}{suffix}"
-            counter += 1
-        used_names.add(candidate.lower())
-        path = artifact_dir / candidate
-        path.write_text(str(block.get("content", "")), encoding="utf-8")
-        metadata = {
-            "filename": candidate,
-            "language": language,
-            "path": str(Path("artifacts") / candidate),
-            **validate_artifact(path, language),
-        }
-        artifacts.append(metadata)
+        valid, validation, extension = _validate_content(content, language, filename)
+        if valid is False:
+            rejected.append({"filename": filename, "language": language, "source": block.get("source", "code_block"),
+                             "valid": False, "validation": validation})
+            continue
+        if Path(filename).suffix.lower() != extension:
+            filename = str(Path(filename).with_suffix(extension))
+        named = bool(block.get("filename")) or bool(_svg_filename_from_content(content))
+        source = str(block.get("source") or "code_block")
+        candidates.append({
+            "filename": filename, "language": language, "content": content,
+            "source": source, "valid": valid, "validation": validation,
+            "priority": 3 if named else 1,
+        })
 
-    # Anexos baixados diretamente pelo Playwright. Mantemos os arquivos na pasta
-    # artifacts para que a Fábrica leia o SVG/JSON original, não apenas o texto da mensagem.
-    for attachment in capture.get("attachments", []):
+    # O sidecar de animação do M1 pode vir como JSON avulso na mensagem,
+    # logo depois de </svg>, sem estar dentro de um bloco de código.
+    expected_outputs = {str(item).lower().lstrip(".") for item in (request.get("expected_outputs") or [])}
+    wants_sidecar = bool(expected_outputs.intersection({"json_sidecar", "sidecar", "json"}))
+    if wants_sidecar:
+        sidecar = _extract_json_sidecar(response_text)
+        if sidecar:
+            valid, validation, extension = _validate_content(sidecar, "json", "animacao_sidecar.json")
+            if valid:
+                candidates.append({
+                    "filename": "animacao_sidecar.json", "language": "json",
+                    "content": sidecar, "source": "assistant_message_loose_json",
+                    "valid": True, "validation": validation, "priority": 3,
+                })
+
+    for index, attachment in enumerate(capture.get("attachments", []) or [], start=1):
         source_path = Path(str(attachment.get("path") or ""))
         if not source_path.is_file():
+            rejected.append({"filename": attachment.get("filename") or source_path.name,
+                             "source": attachment.get("source", "attachment"),
+                             "valid": False, "validation": "arquivo temporário não encontrado"})
             continue
-        filename = safe_filename(attachment.get("filename") or source_path.name, source_path.name)
-        candidate = filename
-        stem, suffix = Path(filename).stem, Path(filename).suffix
-        counter = 2
-        while candidate.lower() in used_names:
-            candidate = f"{stem}_{counter}{suffix}"
-            counter += 1
-        used_names.add(candidate.lower())
-        destination = artifact_dir / candidate
         try:
-            if source_path.resolve() != destination.resolve():
-                shutil.copy2(source_path, destination)
-            language = destination.suffix.lower().lstrip(".") or "text"
-            validation = validate_artifact(destination, language)
-            artifacts.append({
-                "filename": candidate,
-                "language": language,
-                "path": str(Path("artifacts") / candidate),
-                "source": "download",
-                "valid": validation.get("valid"),
-                "validation": validation.get("validation"),
-                "download_url": attachment.get("url", ""),
-            })
+            content = source_path.read_text(encoding="utf-8-sig", errors="strict").strip()
         except Exception as exc:
-            artifacts.append({
-                "filename": candidate,
-                "language": language if 'language' in locals() else "unknown",
-                "path": str(Path("artifacts") / candidate),
-                "source": "download",
-                "valid": False,
-                "validation": f"Falha ao copiar anexo: {exc}",
-            })
+            rejected.append({"filename": attachment.get("filename") or source_path.name,
+                             "source": attachment.get("source", "attachment"),
+                             "valid": False, "validation": f"não foi possível ler o arquivo: {exc}"})
+            continue
+        filename = safe_filename(attachment.get("filename") or source_path.name, f"anexo_{index:02d}{source_path.suffix or '.bin'}")
+        language = source_path.suffix.lower().lstrip(".") or Path(filename).suffix.lower().lstrip(".") or "text"
+        valid, validation, extension = _validate_content(content, language, filename)
+        if valid is False:
+            rejected.append({"filename": filename, "language": language,
+                             "source": attachment.get("source", "attachment"),
+                             "valid": False, "validation": validation})
+            continue
+        if Path(filename).suffix.lower() != extension:
+            filename = str(Path(filename).with_suffix(extension))
+        source = str(attachment.get("source") or "myhub_download")
+        candidates.append({
+            "filename": filename, "language": language, "content": content,
+            "source": source, "valid": valid, "validation": validation,
+            "priority": 5 if source == "myhub_preview" else 4,
+        })
+
+    # Deduplica conteúdo idêntico entre code blocks e anexos. Quando existem ambos,
+    # mantém o nome dado pelo cartão/anexo, em vez de artefato_01.svg genérico.
+    selected_by_digest: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        digest = _content_digest(candidate["content"], candidate["language"], candidate["filename"])
+        candidate["sha256"] = digest
+        existing = selected_by_digest.get(digest)
+        if existing is None or int(candidate.get("priority", 0)) > int(existing.get("priority", 0)):
+            selected_by_digest[digest] = candidate
+
+    # O diretório é exclusivo desta resposta; remove temporários brutos para que
+    # anexo_01.svg/artefato_01.svg não apareçam duplicados ao lado do arquivo final.
+    for child in artifact_dir.iterdir():
+        try:
+            if child.is_file() or child.is_symlink():
+                child.unlink()
+            elif child.is_dir():
+                shutil.rmtree(child)
+        except OSError:
+            pass
+
+    artifacts: list[dict[str, Any]] = []
+    used_names: set[str] = set()
+    for index, candidate in enumerate(selected_by_digest.values(), start=1):
+        filename = safe_filename(candidate["filename"], f"artefato_{index:02d}.txt")
+        stem, suffix = Path(filename).stem, Path(filename).suffix
+        final_name = filename
+        counter = 2
+        while final_name.lower() in used_names:
+            final_name = f"{stem}_{counter}{suffix}"
+            counter += 1
+        used_names.add(final_name.lower())
+        path = artifact_dir / final_name
+        path.write_text(candidate["content"], encoding="utf-8")
+        artifacts.append({
+            "filename": final_name,
+            "language": candidate["language"],
+            "path": str(Path("artifacts") / final_name),
+            "source": candidate["source"],
+            "valid": candidate["valid"],
+            "validation": candidate["validation"],
+            "sha256": candidate["sha256"],
+            "size_bytes": path.stat().st_size,
+        })
 
     result = {
         "success": True,
@@ -132,11 +262,15 @@ def save_result(output_dir: Path, request: dict[str, Any], capture: dict[str, An
         "chat": {"key": chat_key, "url": chat_url, "model": selected_model},
         "response": response_text,
         "code_blocks": capture.get("code_blocks", []),
+        "code_panel_used": bool(capture.get("code_panel_used", False)),
+        "code_panel_title": capture.get("code_panel_title", ""),
         "artifacts": artifacts,
+        "rejected_artifacts": rejected,
         "attachment_diagnostics": capture.get("attachment_diagnostics", []),
         "notes": [
             "Arquivos gerados pela IA são tratados como dados; nenhum código foi executado.",
-            "A validação de SVG verifica apenas a estrutura XML, não a aparência visual.",
+            "SVG foi validado como XML; a renderização visual não foi testada pelo Bridge.",
+            "Conteúdos idênticos entre code blocks e anexos foram deduplicados.",
         ],
     }
     (output_dir / "response.json").write_text(

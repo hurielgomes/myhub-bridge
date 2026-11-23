@@ -109,8 +109,182 @@ class MyHubBrowser:
         )
         return self.page.locator(f"xpath={selector}")
 
+    @staticmethod
+    def _code_element_text(code) -> str:
+        """Extrai texto literal do code block, ignorando números CSS de linha."""
+        try:
+            line_nodes = code.locator(
+                "xpath=./span[contains(concat(' ', normalize-space(@class), ' '), ' block ')]"
+            )
+            if line_nodes.count():
+                return "\n".join((line_nodes.nth(i).text_content() or "") for i in range(line_nodes.count())).strip("\r\n")
+        except Exception:
+            pass
+        try:
+            return (code.text_content() or "").strip("\r\n")
+        except Exception:
+            return (code.inner_text() or "").strip("\r\n")
+
+    @staticmethod
+    def _infer_svg_filename(content: str) -> str:
+        """Infere o nome do arquivo pelo id da raiz SVG, quando não há título explícito."""
+        try:
+            candidates = MyHubBrowser._complete_svg_candidates(content)
+            if candidates:
+                root = ET.fromstring(candidates[0])
+                internal_id = str(root.attrib.get("id") or "").strip()
+                if internal_id:
+                    safe = re.sub(r"[^\w.-]+", "_", internal_id, flags=re.UNICODE).strip("._-")
+                    if safe:
+                        return safe[:110] + ".svg"
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _filename_from_code_element(element) -> str:
+        """Lê data-filename ou o título h1-h6 imediatamente associado ao bloco."""
+        try:
+            value = element.evaluate("""el => {
+                const direct = el.getAttribute('data-filename') || el.getAttribute('title');
+                if (direct) return direct.trim();
+                let node = el.previousElementSibling;
+                for (let i = 0; node && i < 5; i++, node = node.previousElementSibling) {
+                    if (/^H[1-6]$/.test(node.tagName)) return (node.innerText || node.textContent || '').trim();
+                }
+                let parent = el.parentElement;
+                for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
+                    node = parent.previousElementSibling;
+                    for (let i = 0; node && i < 4; i++, node = node.previousElementSibling) {
+                        if (/^H[1-6]$/.test(node.tagName)) return (node.innerText || node.textContent || '').trim();
+                    }
+                }
+                return '';
+            }""")
+            value = str(value or "").strip().strip('"\'')
+            match = re.search(r"([^\s\"'<>]+\.(?:svg|json|xml))\s*$", value, re.I)
+            return Path(match.group(1)).name if match else ""
+        except Exception:
+            return ""
+
+    def _code_blocks_from_container(self, container, *, source: str) -> list[dict[str, str]]:
+        """Extrai todos os blocos de código preservando idioma e nome mostrado no heading."""
+        extracted: list[dict[str, str]] = []
+        blocks = container.locator('[data-streamdown="code-block"]')
+        wrapped = blocks.count() > 0
+        if not wrapped:
+            blocks = container.locator("pre")
+        for block_index in range(blocks.count()):
+            block = blocks.nth(block_index)
+            language = (block.get_attribute("data-language") or "").strip().lower() if wrapped else ""
+            body_matches = block.locator('[data-streamdown="code-block-body"]') if wrapped else block
+            body = body_matches.first if body_matches.count() else block
+            code = body.locator("pre code").first if body.count() else block.locator("pre code").first
+            if not code.count():
+                code = body.locator("code").first if body.count() else block.locator("code").first
+            if not code.count() and not wrapped:
+                code = block.locator("code").first
+            if not code.count():
+                continue
+            content = self._code_element_text(code)
+            if not content.strip():
+                continue
+            if not language:
+                classes = " ".join(filter(None, [
+                    code.get_attribute("class"), block.get_attribute("class")
+                ]))
+                language_match = re.search(r"language-([\w+#.-]+)", classes, re.I)
+                language = language_match.group(1).lower() if language_match else "text"
+            filename = self._filename_from_code_element(block)
+            if not filename:
+                filename = self._filename_from_code_element(code)
+            if not filename and (language in {"svg", "xml"} or re.search(r"<svg\b", content[:20000], re.I)):
+                filename = self._infer_svg_filename(content)
+            extracted.append({
+                "index": str(len(extracted) + 1),
+                "language": language or "text",
+                "filename": filename,
+                "content": content,
+                "source": source,
+            })
+        return extracted
+
+    @staticmethod
+    def _extract_svg_from_srcdoc(srcdoc: str) -> str | None:
+        """Extrai um SVG íntegro do srcdoc do iframe de visualização do MyHub."""
+        from html import unescape
+        source = str(srcdoc or "")
+        candidates = MyHubBrowser._complete_svg_candidates(source)
+        if not candidates:
+            candidates = MyHubBrowser._complete_svg_candidates(unescape(source))
+        return max(candidates, key=len) if candidates else None
+
+    def _code_panel_capture(self) -> dict[str, Any]:
+        """Captura código real do painel lateral (<aside>), não apenas o resumo da mensagem."""
+        result: dict[str, Any] = {"title": "", "code_blocks": [], "signature": ""}
+        try:
+            asides = self.page.locator("aside")
+            for aside_index in range(asides.count() - 1, -1, -1):
+                aside = asides.nth(aside_index)
+                if not aside.is_visible():
+                    continue
+                if not aside.locator('[data-streamdown="code-block"]').count() and not aside.locator("pre code").count():
+                    continue
+                try:
+                    heading = aside.locator("header h2").first
+                    if heading.count():
+                        result["title"] = (heading.inner_text() or "").strip()
+                except Exception:
+                    pass
+                extracted = self._code_blocks_from_container(aside, source="myhub_code_panel")
+                if extracted:
+                    panel_title = result["title"]
+                    if len(extracted) == 1 and not extracted[0].get("filename"):
+                        title_match = re.search(r"([^\s]+\.(?:svg|json|xml))\s*$", panel_title, re.I)
+                        if title_match:
+                            extracted[0]["filename"] = Path(title_match.group(1)).name
+                    result["code_blocks"] = extracted
+                    material = panel_title + "\n" + "\n".join(
+                        item["language"] + "\n" + item["content"] for item in extracted
+                    )
+                    result["signature"] = hashlib.sha256(material.encode("utf-8")).hexdigest()
+                    return result
+        except Exception:
+            logging.exception("Erro ao capturar painel lateral de código do MyHub")
+        return result
+
+    @staticmethod
+    def _merge_code_blocks(*groups: list[dict[str, str]]) -> list[dict[str, str]]:
+        merged: list[dict[str, str]] = []
+        positions: dict[str, int] = {}
+        for group in groups:
+            for original in group or []:
+                item = dict(original)
+                content = str(item.get("content", ""))
+                language = str(item.get("language", "text")).lower()
+                digest = hashlib.sha256((language + "\0" + content.strip()).encode("utf-8")).hexdigest()
+                if not content.strip():
+                    continue
+                if digest in positions:
+                    # Se a mesma fonte aparece na mensagem e no painel, preserva o nome
+                    # específico que uma das representações possa trazer.
+                    current = merged[positions[digest]]
+                    if item.get("filename") and not current.get("filename"):
+                        current["filename"] = item["filename"]
+                    if item.get("source") == "myhub_code_panel" and current.get("source") != "myhub_code_panel":
+                        current["source"] = item["source"]
+                    continue
+                item["index"] = str(len(merged) + 1)
+                positions[digest] = len(merged)
+                merged.append(item)
+        return merged
+
     def assistant_capture(self) -> dict[str, Any]:
-        """Captura texto e blocos de código da última mensagem do assistente."""
+        """Captura texto, vários blocos de código e separadamente o painel lateral."""
+        result: dict[str, Any] = {
+            "text": "", "code_blocks": [], "has_attachment": False,
+            "code_panel": {"title": "", "code_blocks": [], "signature": ""},
+        }
         try:
             messages = self._assistant_messages()
             for index in range(messages.count() - 1, -1, -1):
@@ -125,36 +299,17 @@ class MyHubBrowser:
                     content = message
                 target = content.last if content.count() else message
                 text = target.inner_text().strip()
-                code_blocks: list[dict[str, str]] = []
-                code_nodes = target.locator("pre")
-                for code_index in range(code_nodes.count()):
-                    pre = code_nodes.nth(code_index)
-                    code = pre.locator("code")
-                    source = code.first if code.count() else pre
-                    code_text = (source.text_content() or "").strip("\r\n")
-                    classes = " ".join(filter(None, [
-                        source.get_attribute("class"), pre.get_attribute("class")
-                    ]))
-                    language_match = re.search(r"language-([\w+#.-]+)", classes, re.I)
-                    language = language_match.group(1) if language_match else "text"
-                    filename = (
-                        source.get_attribute("data-filename")
-                        or pre.get_attribute("data-filename")
-                        or source.get_attribute("title")
-                        or pre.get_attribute("title")
-                    )
-                    code_blocks.append({
-                        "index": str(code_index + 1),
-                        "language": language,
-                        "filename": filename or "",
-                        "content": code_text,
-                    })
+                code_blocks = self._code_blocks_from_container(target, source="assistant_message")
                 has_attachment = self._message_has_download(message)
                 if text or code_blocks or has_attachment:
-                    return {"text": text, "code_blocks": code_blocks, "has_attachment": has_attachment}
+                    result.update(text=text, code_blocks=code_blocks, has_attachment=has_attachment)
+                    break
         except Exception:
             logging.exception("Erro ao capturar mensagem do assistente")
-        return {"text": "", "code_blocks": []}
+        # O painel de código é irmão da conversa; o preview SVG é outro tipo de painel
+        # e é capturado sob demanda ao abrir cada cartão de arquivo.
+        result["code_panel"] = self._code_panel_capture()
+        return result
 
     def assistant_text(self) -> str:
         return str(self.assistant_capture().get("text", ""))
@@ -164,16 +319,43 @@ class MyHubBrowser:
             "a[download]", "a[href*='.svg' i]", "a[href*='.json' i]",
             "button[aria-label*='download' i]", "button[aria-label*='baixar' i]",
             "[role='button'][aria-label*='download' i]", "[role='button'][aria-label*='baixar' i]",
-            "[data-testid*='download' i]", "[data-testid*='attachment' i]", "[data-testid*='file' i]",
+            "[data-testid*='attachment' i]", "[data-testid*='file' i]",
+            "button:has-text('.svg')", "button:has-text('.json')",
+            "[role='button']:has-text('.svg')", "[role='button']:has-text('.json')",
             "button:has-text('Baixar')", "button:has-text('Download')",
-            "[role='button']:has-text('Baixar')", "[role='button']:has-text('Download')",
         ]
         for selector in selectors:
             try:
-                if message.locator(selector).count():
+                locs = message.locator(selector)
+                for index in range(min(locs.count(), 16)):
+                    loc = locs.nth(index)
+                    try:
+                        inside_code = loc.evaluate("el => !!el.closest('[data-streamdown=\"code-block\"]')")
+                        if inside_code:
+                            continue
+                    except Exception:
+                        pass
                     return True
             except Exception:
                 continue
+        # O cartão de arquivo pode não ter .svg no título nem botão de download:
+        # o tipo vem em um span independente (ex.: título + span "svg").
+        try:
+            cards = message.locator("button, [role='button']")
+            for index in range(min(cards.count(), 48)):
+                card = cards.nth(index)
+                try:
+                    if card.evaluate("el => !!el.closest('[data-streamdown=\"code-block\"]')"):
+                        continue
+                    has_file_type = card.evaluate(
+                        "el => [...el.querySelectorAll('span')].some(n => /^(svg|json|xml)$/i.test((n.innerText || n.textContent || '').trim()))"
+                    )
+                    if has_file_type:
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
         return False
 
     def generating(self) -> bool:
@@ -337,14 +519,19 @@ class MyHubBrowser:
         return extensions
 
     def _attachment_candidates(self):
+        """Localiza anexos do MyHub, inclusive cartões cujo título não tem extensão.
+
+        O MyHub pode renderizar o nome e o tipo em spans separados:
+        <span>Cesto perfurado suspenso</span><span>svg</span>.
+        Nesses casos o botão é um cartão de arquivo mesmo sem ``.svg`` no título.
+        """
         messages = self._assistant_messages()
         if not messages.count():
             return [], []
         message = messages.nth(messages.count() - 1)
         configured = self.cfg.get("selectors", {}).get("attachments", [])
         selectors = list(configured) + [
-            "a[download]",
-            "a[href*='.svg' i]", "a[href*='.json' i]",
+            "a[download]", "a[href*='.svg' i]", "a[href*='.json' i]",
             "a[href*='download' i]", "a[href*='attachment' i]", "a[href*='file' i]",
             "button[aria-label*='download' i]", "button[aria-label*='baixar' i]",
             "button[title*='download' i]", "button[title*='baixar' i]",
@@ -354,28 +541,48 @@ class MyHubBrowser:
             "[role='button']:has-text('Baixar')", "[role='button']:has-text('Download')",
             "a:has-text('.svg')", "button:has-text('.svg')", "[role='button']:has-text('.svg')",
             "a:has-text('.json')", "button:has-text('.json')", "[role='button']:has-text('.json')",
-            "a:has-text('SVG')", "button:has-text('SVG')", "[role='button']:has-text('SVG')",
-            "a:has-text('JSON')", "button:has-text('JSON')", "[role='button']:has-text('JSON')",
+            # Cartões MyHub: título e tipo (svg/json) aparecem em spans diferentes.
+            "button", "[role='button']",
         ]
         candidates, diagnostics = [], []
-        # Um seletor CSS combinado retorna cada elemento uma vez, mesmo que ele
-        # corresponda a mais de um seletor. Não deduplicar pelo texto/aria: dois
-        # botões de download distintos (SVG e JSON) podem ter rótulos idênticos.
+        seen_elements: set[str] = set()
         try:
             locs = message.locator(", ".join(selectors))
-            for i in range(min(locs.count(), 24)):
+            for i in range(min(locs.count(), 96)):
                 loc = locs.nth(i)
                 if not loc.is_visible():
                     continue
-                info = loc.evaluate("""el => ({
-                    tag: el.tagName.toLowerCase(), href: el.getAttribute('href') || '',
-                    download: el.getAttribute('download') || '',
-                    aria: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '',
-                    text: (el.innerText || el.textContent || '').trim().slice(0,180),
-                    parentText: (el.parentElement?.innerText || '').trim().slice(0,180),
-                    testid: el.getAttribute('data-testid') || '',
-                    cls: (typeof el.className === 'string' ? el.className : '').slice(0,120)
-                })""")
+                info = loc.evaluate(r"""el => {
+                    const norm = value => (value || '').replace(/\s+/g, ' ').trim();
+                    const text = norm(el.innerText || el.textContent || '');
+                    const parentText = norm(el.parentElement?.innerText || '');
+                    const spans = [...el.querySelectorAll('span')].map(node => norm(node.innerText || node.textContent || ''));
+                    const fileType = spans.find(value => /^(svg|json|xml)$/i.test(value)) || '';
+                    const combined = [text, el.getAttribute('aria-label') || '', el.getAttribute('title') || ''].join(' ');
+                    const match = combined.match(/[^\s"'<>]+\.(?:svg|json|xml)/i);
+                    const titleSpan = spans.find(value => value && !/^(svg|json|xml)$/i.test(value)) || '';
+                    return {
+                        tag: el.tagName.toLowerCase(), href: el.getAttribute('href') || '',
+                        download: el.getAttribute('download') || '',
+                        aria: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '',
+                        text: text.slice(0,240), parentText: parentText.slice(0,240),
+                        filename: match ? match[0] : '',
+                        cardTitle: titleSpan || norm(el.getAttribute('title') || ''),
+                        fileType: fileType.toLowerCase(),
+                        testid: el.getAttribute('data-testid') || '',
+                        cls: (typeof el.className === 'string' ? el.className : '').slice(0,180),
+                        insideCodeBlock: !!el.closest('[data-streamdown="code-block"]')
+                    };
+                }""")
+                # Evita elementos duplicados vindos de seletores sobrepostos.
+                element_key = str(loc.evaluate("el => el.tagName + '|' + (el.getAttribute('data-testid') || '') + '|' + (el.innerText || '').slice(0,160) + '|' + (el.outerHTML || '').slice(0,180)"))
+                if element_key in seen_elements:
+                    continue
+                seen_elements.add(element_key)
+
+                # Os botões internos de baixar/copiar code blocks não são anexos.
+                if info.get("insideCodeBlock"):
+                    continue
                 safe_info = dict(info)
                 raw_href = str(info.get("href") or "")
                 if raw_href:
@@ -384,21 +591,28 @@ class MyHubBrowser:
                         f"{parsed_href.scheme}://{parsed_href.netloc}{parsed_href.path}"
                         if parsed_href.scheme else parsed_href.path
                     )
-                diagnostics.append(safe_info)
-                label = " ".join(str(info.get(k, "")) for k in ("href", "download", "aria", "title", "text", "parentText", "testid", "cls")).lower()
-                looks_like_file = any(x in label for x in (
-                    ".svg", ".json", "download", "baixar", "arquivo", "anexo", "attachment", "file"
-                ))
+                label = " ".join(str(info.get(k, "")) for k in (
+                    "href", "download", "aria", "title", "text", "parentText", "testid", "cls"
+                )).lower()
+                file_type = str(info.get("fileType") or "").lower()
+                looks_like_file = (
+                    bool(info.get("filename"))
+                    or file_type in {"svg", "json", "xml"}
+                    or any(x in label for x in (
+                        "download", "baixar", "arquivo", "anexo", "attachment", "file"
+                    ))
+                )
+                # Registra somente candidatos/controles potencialmente relevantes; os
+                # spans de tipo isolados nunca são candidatos pois não são botões/links.
                 if looks_like_file:
+                    diagnostics.append(safe_info)
                     candidates.append((loc, info))
         except Exception:
             logging.exception("Falha ao enumerar elementos de anexo da última mensagem")
         if not diagnostics:
             try:
-                messages = self._assistant_messages()
-                if messages.count():
-                    excerpt = messages.nth(messages.count() - 1).inner_html()[:12000]
-                    diagnostics.append({"kind": "assistant_message_dom_excerpt", "html_excerpt": excerpt})
+                excerpt = message.inner_html()[:12000]
+                diagnostics.append({"kind": "assistant_message_dom_excerpt", "html_excerpt": excerpt})
             except Exception:
                 pass
         return candidates, diagnostics
@@ -519,64 +733,464 @@ class MyHubBrowser:
                     continue
         return False
 
+    @classmethod
+    def _inline_svg_entries(cls, capture: dict[str, Any]) -> list[dict[str, str]]:
+        """Lista SVGs íntegros já presentes em code blocks ou no texto da resposta."""
+        entries: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for block in capture.get("code_blocks", []) or []:
+            content = str(block.get("content", ""))
+            for svg in cls._complete_svg_candidates(content):
+                try:
+                    canonical = ET.canonicalize(xml_data=svg, strip_text=True)
+                except Exception:
+                    canonical = svg.strip()
+                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                filename = str(block.get("filename") or cls._infer_svg_filename(svg) or "")
+                entries.append({"filename": filename, "content": svg, "digest": digest})
+        for svg in cls._complete_svg_candidates(str(capture.get("text", ""))):
+            try:
+                canonical = ET.canonicalize(xml_data=svg, strip_text=True)
+            except Exception:
+                canonical = svg.strip()
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            entries.append({"filename": cls._infer_svg_filename(svg), "content": svg, "digest": digest})
+        return entries
+
+    @staticmethod
+    def _expected_filenames_from_prompt(prompt: str | None) -> list[str]:
+        """Lê nomes explícitos em instruções da Fábrica (ARQUIVO 1: x.svg)."""
+        names: list[str] = []
+        for match in re.finditer(
+            r"(?im)^\s*(?:ARQUIVO\s+\d+\s*:\s*|NOME\s+DO\s+ARQUIVO\s*:\s*)([^\r\n]*?\.(?:svg|json))\b",
+            str(prompt or ""),
+        ):
+            name = Path(match.group(1).strip().strip('"\'' )).name
+            if name and name.lower() not in {x.lower() for x in names}:
+                names.append(name)
+        return names
+
+    @classmethod
+    def _inline_svg_covers_request(cls, capture: dict[str, Any], prompt: str | None) -> bool:
+        entries = cls._inline_svg_entries(capture)
+        if not entries:
+            return False
+        requested = cls._expected_filenames_from_prompt(prompt)
+        if not requested:
+            # Sem nomes explícitos, só concluímos pelo inline quando a mensagem não
+            # sinaliza cartões/anexos adicionais que também precisariam ser lidos.
+            return len(entries) >= 1 and not bool(capture.get("has_attachment"))
+        available = set()
+        for item in entries:
+            name = str(item.get("filename") or "")
+            if name:
+                available.add(Path(name).stem.casefold())
+            inferred = cls._infer_svg_filename(item.get("content", ""))
+            if inferred:
+                available.add(Path(inferred).stem.casefold())
+        wanted = {Path(name).stem.casefold() for name in requested}
+        if wanted.issubset(available):
+            return True
+        # Só usamos a quantidade como fallback quando nenhum bloco trouxe nome
+        # explícito nem ID interno. Havendo identificadores, não presumimos que
+        # dois desenhos quaisquer correspondam aos dois recursos solicitados.
+        all_unnamed = all(
+            not str(item.get("filename") or "").strip()
+            and not cls._infer_svg_filename(item.get("content", ""))
+            for item in entries
+        )
+        return all_unnamed and len(entries) >= len(requested)
+
+    def _capture_svg_preview(self, locator, info: dict[str, Any], destination: Path,
+                             *, filename: str, index: int) -> tuple[bool, str]:
+        """Abre cartão SVG e extrai seu srcdoc, mesmo quando o título não tem .svg."""
+        try:
+            locator.click(timeout=5000)
+        except Exception as exc:
+            return False, f"não foi possível abrir o preview: {exc}"
+
+        card_title = str(info.get("cardTitle") or info.get("title") or "").strip()
+        expected_title = card_title or Path(filename).stem
+        deadline = time.monotonic() + float(self.cfg.get("timeouts", {}).get("preview_seconds", 2.5))
+        last_error = "painel iframe ainda não apareceu"
+        while time.monotonic() < deadline:
+            try:
+                frames = self.page.locator("iframe[srcdoc], iframe[title]")
+                for frame_index in range(frames.count() - 1, -1, -1):
+                    frame = frames.nth(frame_index)
+                    if not frame.is_visible():
+                        continue
+                    title = str(frame.get_attribute("title") or "").strip()
+                    if title and expected_title:
+                        # O título do preview pode ser o nome amigável sem extensão,
+                        # ou o filename literal nas versões antigas do MyHub.
+                        accepted_titles = {
+                            expected_title.casefold(),
+                            Path(filename).name.casefold(),
+                            Path(filename).stem.casefold(),
+                        }
+                        if title.casefold() not in accepted_titles:
+                            continue
+                    srcdoc = str(frame.get_attribute("srcdoc") or "")
+                    svg = self._extract_svg_from_srcdoc(srcdoc)
+                    if not svg:
+                        # Fallback para DOM interno quando srcdoc não está exposto.
+                        try:
+                            frame_title = (title or expected_title).replace(chr(92), "").replace(chr(34), "").replace(chr(39), "")
+                            svg_locator = self.page.frame_locator(f'iframe[title="{frame_title}"]').locator("svg").first
+                            if svg_locator.count():
+                                raw_svg = svg_locator.evaluate("el => el.outerHTML")
+                                candidates = self._complete_svg_candidates(raw_svg)
+                                svg = max(candidates, key=len) if candidates else None
+                        except Exception:
+                            svg = None
+                    if svg:
+                        # Usa sempre o id interno do SVG como nome canônico quando
+                        # existir; títulos legíveis do cartão servem apenas de fallback.
+                        actual_name = self._infer_svg_filename(svg)
+                        if not actual_name:
+                            safe_title = re.sub(r"[^\w.-]+", "_", expected_title, flags=re.UNICODE).strip("._-")
+                            actual_name = (safe_title[:110] or f"anexo_{index:02d}") + ".svg"
+                        final_destination = destination.with_name(actual_name)
+                        counter = 2
+                        while final_destination.exists() and final_destination != destination:
+                            final_destination = destination.with_name(f"{Path(actual_name).stem}_{counter}.svg")
+                            counter += 1
+                        final_destination.parent.mkdir(parents=True, exist_ok=True)
+                        final_destination.write_text(svg, encoding="utf-8")
+                        valid, message = self._validate_download(final_destination, ".svg")
+                        if valid:
+                            # Devolve o caminho definitivo ao chamador via info para
+                            # que ele registre o nome baseado no id interno.
+                            info["captured_filename"] = final_destination.name
+                            info["captured_path"] = str(final_destination)
+                            return True, message
+                        final_destination.unlink(missing_ok=True)
+                        last_error = message
+            except Exception as exc:
+                last_error = str(exc)
+            self.page.wait_for_timeout(120)
+        return False, last_error
+
+    @staticmethod
+    def _safe_download_name(value: str, fallback: str) -> str:
+        name = Path(str(value or "").strip().strip('"\'')).name
+        name = re.sub(r"[^\w. -]+", "_", name, flags=re.UNICODE).strip(" .")
+        return (name[:120] if name else fallback)
+
+    @staticmethod
+    def _svg_file_name_from_path(path: Path, prompt: str | None = None) -> str:
+        """Prefere o nome pedido no prompt quando o id interno do SVG coincide."""
+        try:
+            root = ET.parse(path).getroot()
+            internal_id = str(root.attrib.get("id") or "").strip()
+            if internal_id:
+                safe_id = re.sub(r"[^\w.-]+", "_", internal_id, flags=re.UNICODE).strip("._-")
+                if safe_id:
+                    requested = MyHubBrowser._expected_filenames_from_prompt(prompt)
+                    for name in requested:
+                        if Path(name).stem.casefold() == safe_id.casefold():
+                            return name
+                    return safe_id[:110] + ".svg"
+        except Exception:
+            pass
+        return path.name if path.suffix.lower() == ".svg" else path.stem + ".svg"
+
+    def _download_code_block_files(self, scope, expected: set[str], download_dir: Path,
+                                   *, prompt: str | None = None, source: str = "myhub_code_block_download",
+                                   force_all: bool = False) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+        """Usa o botão Download do próprio bloco quando o texto DOM veio truncado.\n\n        O syntax highlighter do MyHub pode interpretar tags SVG como elementos HTML/SVG\n        e apagá-las do textContent. O download do bloco preserva o arquivo original.\n        """
+        saved: list[dict[str, str]] = []
+        diagnostics: list[dict[str, Any]] = []
+        try:
+            blocks = scope.locator('[data-streamdown="code-block"]')
+            for index in range(blocks.count()):
+                block = blocks.nth(index)
+                language = str(block.get_attribute("data-language") or "").strip().lower()
+                filename = self._filename_from_code_element(block)
+                ext = Path(filename).suffix.lower() if filename else ""
+                if ext not in expected:
+                    if language == "svg" and ".svg" in expected:
+                        ext = ".svg"
+                    elif language == "json" and ".json" in expected:
+                        ext = ".json"
+                    elif language in {"xml", "html"} and ".svg" in expected:
+                        # Painel CODE - XML usado pelo MyHub para exibir um arquivo SVG.
+                        ext = ".svg"
+                    else:
+                        continue
+                button = block.locator(
+                    '[data-streamdown="code-block-download-button"], '
+                    'button[aria-label*="Download file" i], button[aria-label*="Baixar arquivo" i]'
+                ).first
+                if not button.count() or not button.is_visible():
+                    continue
+                fallback_name = filename or f"codigo_{index + 1:02d}{ext}"
+                try:
+                    timeout_ms = int(self.cfg.get("timeouts", {}).get("download_event_ms", 7000))
+                    with self.page.expect_download(timeout=timeout_ms) as download_info:
+                        button.click(timeout=5000)
+                    download = download_info.value
+                    suggested = self._safe_download_name(download.suggested_filename or fallback_name, fallback_name)
+                    if Path(suggested).suffix.lower() not in {".svg", ".json", ".xml", ".bin"}:
+                        suggested = fallback_name
+                    download_dir.mkdir(parents=True, exist_ok=True)
+                    destination = download_dir / suggested
+                    counter = 2
+                    while destination.exists():
+                        destination = download_dir / f"{Path(suggested).stem}_{counter}{Path(suggested).suffix}"
+                        counter += 1
+                    download.save_as(str(destination))
+                    actual_ext = self._sniff_extension(destination, ext or ".bin")
+                    if actual_ext not in expected or actual_ext not in {".svg", ".json"}:
+                        diagnostics.append({"code_block_download": index + 1, "result": "invalid_extension",
+                                            "filename": destination.name, "detected_extension": actual_ext})
+                        destination.unlink(missing_ok=True)
+                        continue
+                    valid, validation = self._validate_download(destination, actual_ext)
+                    if not valid:
+                        diagnostics.append({"code_block_download": index + 1, "result": "invalid_file",
+                                            "filename": destination.name, "validation": validation})
+                        destination.unlink(missing_ok=True)
+                        continue
+                    if actual_ext == ".svg":
+                        canonical_name = self._svg_file_name_from_path(destination, prompt)
+                        final_path = destination.with_name(canonical_name)
+                    else:
+                        final_path = destination.with_suffix(actual_ext)
+                    if final_path != destination:
+                        counter = 2
+                        while final_path.exists():
+                            final_path = final_path.with_name(f"{final_path.stem}_{counter}{final_path.suffix}")
+                            counter += 1
+                        destination.replace(final_path)
+                    saved.append({"filename": final_path.name, "path": str(final_path),
+                                  "source": source, "url": ""})
+                    diagnostics.append({"code_block_download": index + 1, "result": "downloaded",
+                                        "filename": final_path.name, "detected_extension": actual_ext,
+                                        "validation": validation})
+                    logging.info("Arquivo recuperado pelo botão Download do code block: %s", final_path.name)
+                    if not force_all and len({Path(item["filename"]).suffix.lower() for item in saved}) >= len(expected):
+                        break
+                except PlaywrightTimeoutError as exc:
+                    diagnostics.append({"code_block_download": index + 1, "result": "download_timeout",
+                                        "filename": fallback_name, "error": str(exc)[:500]})
+                except Exception as exc:
+                    diagnostics.append({"code_block_download": index + 1, "result": "download_failed",
+                                        "filename": fallback_name, "error": str(exc)[:500]})
+        except Exception as exc:
+            diagnostics.append({"code_block_download": "scan", "result": "scan_failed", "error": str(exc)[:500]})
+        return saved, diagnostics
+
+    def _cleanup_generation_tabs(self, original_pages: set[Any], original_url: str) -> None:
+        """Fecha popups de geração de imagens e restaura o chat se houve redirecionamento."""
+        try:
+            if self.context:
+                for page in list(self.context.pages):
+                    if page is not self.page and page not in original_pages:
+                        try:
+                            logging.info("Fechando aba auxiliar aberta durante geração: %s", page.url)
+                            page.close()
+                        except Exception:
+                            pass
+        except Exception:
+            logging.debug("Não foi possível enumerar abas auxiliares do MyHub.")
+        try:
+            old = urlparse(original_url)
+            current = urlparse(self.page.url)
+            if (old.netloc.endswith("myhub.ia.br") and re.match(r"^/chat(?:/|$)", old.path)
+                    and current.netloc.endswith("myhub.ia.br")
+                    and re.search(r"image|imagem|gerac|generation", current.path, re.I)):
+                logging.warning("MyHub desviou para geração de imagens; retornando ao chat original.")
+                self.page.goto(original_url, wait_until="domcontentloaded")
+                self.page.wait_for_timeout(500)
+        except Exception:
+            logging.exception("Falha ao retornar ao chat após redirecionamento de imagens.")
+
     def _collect_downloads(self, expected_outputs: list[str] | None, download_dir: Path,
-                           capture: dict[str, Any], *, force_all: bool = False) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+                           capture: dict[str, Any], *, force_all: bool = False,
+                           prompt: str | None = None) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         expected = self._expected_extensions(expected_outputs)
         if not expected:
             return [], []
-        has_valid_svg = self._has_valid_inline_svg(capture)
+        inline_svgs = self._inline_svg_entries(capture)
+        has_valid_svg = bool(inline_svgs)
         has_valid_json = self._has_valid_inline_json(capture)
         missing = {ext for ext in expected if not (
             (ext == ".svg" and has_valid_svg)
             or (ext == ".json" and has_valid_json)
         )}
-        if not missing and not force_all:
+
+        # Em lotes, a IA pode devolver todos os arquivos como blocos de código.
+        # Se os SVGs pedidos já estão íntegros no DOM, não abrimos cartões nem
+        # esperamos por downloads que não existem (economiza vários segundos por lote).
+        if force_all and ".svg" in expected and self._inline_svg_covers_request(capture, prompt):
+            return [], [{"capture": "inline_complete", "svg_count": len(inline_svgs),
+                         "message": "todos os SVGs solicitados já estavam nos blocos de código"}]
+        if not force_all and not missing:
             return [], []
-        if force_all:
-            # Em lotes pode haver vários SVGs do mesmo tipo. Precisamos baixar todos,
-            # mesmo quando a mensagem também contém um bloco inline válido.
-            missing = set(expected)
 
         download_dir.mkdir(parents=True, exist_ok=True)
         diagnostics: list[dict[str, Any]] = []
-        candidates: list[tuple[Any, dict[str, Any]]] = []
-        deadline = time.monotonic() + min(18, float(self.cfg.get("timeouts", {}).get("attachment_seconds", 14)))
-        while time.monotonic() < deadline:
-            candidates, diagnostics = self._attachment_candidates()
-            if candidates:
-                break
-            self.page.wait_for_timeout(500)
+        # Primeiro tenta os botões Download que ficam dentro dos próprios blocos.
+        # Isso recupera SVGs cujo textContent foi truncado pelo parser HTML do browser.
+        code_saved, code_diagnostics = self._download_code_block_files(
+            self.page, expected, download_dir, prompt=prompt, force_all=force_all
+        )
+        saved: list[dict[str, str]] = list(code_saved)
+        diagnostics.extend({"code_block": item} for item in code_diagnostics)
+        downloaded_exts = {Path(item["filename"]).suffix.lower() for item in saved}
+        missing.difference_update(downloaded_exts)
+        if not force_all and not missing:
+            return saved, diagnostics
+        if force_all and saved:
+            requested_names = {Path(name).stem.casefold() for name in self._expected_filenames_from_prompt(prompt)}
+            downloaded_names = {Path(item["filename"]).stem.casefold() for item in saved if Path(item["filename"]).suffix.lower() == ".svg"}
+            if requested_names and requested_names.issubset(downloaded_names):
+                return saved, diagnostics + [{"capture": "code_block_downloads_complete", "count": len(saved)}]
+        candidates, attachment_diagnostics = self._attachment_candidates()
+        diagnostics.extend(attachment_diagnostics)
+        if not candidates:
+            # A resposta pode trazer cartões logo após o texto. Uma janela curta é
+            # suficiente; não bloqueia 14–18 s quando o código inline já foi capturado.
+            wait_seconds = 1.5 if inline_svgs else min(4.0, float(self.cfg.get("timeouts", {}).get("attachment_seconds", 4)))
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline and not candidates:
+                self.page.wait_for_timeout(250)
+                candidates, attachment_diagnostics = self._attachment_candidates()
+                diagnostics.extend(attachment_diagnostics)
+        if not candidates:
+            return saved, diagnostics + ([{"capture": "no_attachment_cards", "inline_svg_count": len(inline_svgs)}])
 
-        saved: list[dict[str, str]] = []
-        seen_files: set[str] = set()
+        seen_files: set[str] = {str(item.get("digest")) for item in inline_svgs if item.get("digest")}
         attempts: list[dict[str, Any]] = []
         for index, (locator, info) in enumerate(candidates, start=1):
-            label = " ".join(str(info.get(k, "")) for k in ("href", "download", "aria", "title", "text", "parentText")).lower()
-            identified_ext = next((ext for ext in sorted(expected) if ext[1:] in label), None)
+            label = " ".join(str(info.get(k, "")) for k in (
+                "href", "download", "aria", "title", "text", "parentText"
+            )).lower()
+            filename_hint = str(info.get("filename") or "").strip()
+            identified_ext = Path(filename_hint).suffix.lower() if filename_hint else None
+            if not identified_ext:
+                file_type = str(info.get("fileType") or "").lower()
+                type_map = {"svg": ".svg", "json": ".json", "xml": ".xml"}
+                identified_ext = type_map.get(file_type) or next(
+                    (ext for ext in sorted(expected) if ext[1:] in label), None
+                )
+            # O MyHub às vezes rotula um cartão SVG como XML (o painel CODE usa
+            # a linguagem do editor, não a extensão real do arquivo).
+            if identified_ext == ".xml" and ".svg" in expected:
+                identified_ext = ".svg"
+            if identified_ext and identified_ext not in expected:
+                continue
             if identified_ext and identified_ext not in missing and not force_all:
                 continue
 
-            # Não descarte um botão genérico quando mais de um formato foi solicitado.
-            # O nome/extensão real será obtido pelo evento Download e pelo conteúdo do arquivo.
-            hint_ext = identified_ext or (next(iter(missing)) if len(missing) == 1 else ".bin")
             href = str(info.get("href") or "")
-            file_name = str(info.get("download") or "")
+            file_name = filename_hint or str(info.get("download") or "")
             if not file_name:
                 file_name = Path(urlparse(href).path).name if href else ""
+            hint_ext = identified_ext or (
+                next(iter(missing)) if len(missing) == 1
+                else (next(iter(expected)) if len(expected) == 1 else ".bin")
+            )
             if not file_name or Path(file_name).suffix.lower() not in {".svg", ".json", ".xml", ".bin"}:
-                file_name = f"anexo_{index:02d}{hint_ext}"
+                # Nome provisório: o preview normalmente revela o id interno e
+                # substituiremos este nome pelo id após extrair o XML completo.
+                title_hint = str(info.get("cardTitle") or info.get("title") or "").strip()
+                safe_title = re.sub(r"[^\w.-]+", "_", title_hint, flags=re.UNICODE).strip("._-")
+                file_name = (safe_title[:100] if safe_title else f"anexo_{index:02d}") + hint_ext
             file_name = re.sub(r"[^\w. -]+", "_", Path(file_name).name, flags=re.UNICODE).strip(" .") or f"anexo_{index:02d}{hint_ext}"
-
             destination = download_dir / file_name
             counter = 2
             while destination.exists():
                 destination = download_dir / f"{Path(file_name).stem}_{counter}{Path(file_name).suffix}"
                 counter += 1
 
+            # Os cartões apresentados pelo MyHub como botões com nome de arquivo
+            # abrem um painel de preview com iframe/srcdoc; não disparam Download.
+            is_preview_card = (
+                str(info.get("tag", "")).lower() == "button"
+                and (str(info.get("fileType") or "").lower() == "svg" or Path(file_name).suffix.lower() == ".svg")
+                and not href and not info.get("download")
+            )
+            if is_preview_card:
+                ok, validation_message = self._capture_svg_preview(
+                    locator, info, destination, filename=file_name, index=index
+                )
+                if ok:
+                    captured_path = Path(str(info.get("captured_path") or destination))
+                    captured_name = str(info.get("captured_filename") or captured_path.name)
+                    # O destino pode ter mudado do título visível para o id da raiz SVG.
+                    destination = captured_path
+                    file_name = captured_name
+                    try:
+                        canonical = ET.canonicalize(xml_data=destination.read_text(encoding="utf-8"), strip_text=True)
+                    except Exception:
+                        canonical = destination.read_text(encoding="utf-8").strip()
+                    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                    if digest in seen_files:
+                        destination.unlink(missing_ok=True)
+                        attempts.append({"candidate": index, "result": "duplicate", "filename": file_name,
+                                         "source": "preview_iframe"})
+                    else:
+                        seen_files.add(digest)
+                        saved.append({"filename": destination.name, "path": str(destination),
+                                      "source": "myhub_preview", "url": ""})
+                        missing.discard(".svg")
+                        attempts.append({"candidate": index, "result": "preview_captured",
+                                         "filename": destination.name, "detected_extension": ".svg",
+                                         "validation": validation_message})
+                        logging.info("SVG do preview do MyHub capturado: %s", destination.name)
+                else:
+                    # Algumas versões do MyHub abrem um painel CODE - XML sem iframe.
+                    # Captura o aside criado depois do clique e tenta o Download do bloco.
+                    panel = self._code_panel_capture()
+                    panel_blocks = panel.get("code_blocks", [])
+                    if panel_blocks:
+                        capture["code_blocks"] = self._merge_code_blocks(
+                            capture.get("code_blocks", []), panel_blocks
+                        )
+                        capture["code_panel_used"] = True
+                        capture["code_panel_title"] = panel.get("title", "")
+                        asides = self.page.locator("aside")
+                        panel_saved: list[dict[str, str]] = []
+                        if asides.count():
+                            panel_saved, panel_diag = self._download_code_block_files(
+                                asides.last, expected, download_dir, prompt=prompt,
+                                source="myhub_code_panel_download", force_all=force_all
+                            )
+                            diagnostics.extend({"code_panel_download": item} for item in panel_diag)
+                        saved.extend(panel_saved)
+                        downloaded_exts = {Path(item["filename"]).suffix.lower() for item in panel_saved}
+                        missing.difference_update(downloaded_exts)
+                        if any(Path(item["filename"]).suffix.lower() == ".svg" for item in panel_saved):
+                            attempts.append({"candidate": index, "result": "code_panel_downloaded",
+                                             "filenames": [item["filename"] for item in panel_saved]})
+                        elif any(MyHubBrowser._complete_svg_candidates(str(block.get("content", "")))
+                                 for block in panel_blocks):
+                            attempts.append({"candidate": index, "result": "code_panel_captured",
+                                             "title": panel.get("title", "")})
+                        else:
+                            attempts.append({"candidate": index, "result": "preview_and_code_panel_failed",
+                                             "filename": file_name, "error": validation_message,
+                                             "panel_title": panel.get("title", "")})
+                    else:
+                        attempts.append({"candidate": index, "result": "preview_failed",
+                                         "filename": file_name, "error": validation_message})
+                if not force_all and not missing:
+                    break
+                continue
+
             downloaded = False
             download_error = ""
             try:
-                timeout_ms = int(self.cfg.get("timeouts", {}).get("download_event_ms", 10000))
+                timeout_ms = int(self.cfg.get("timeouts", {}).get("download_event_ms", 6000))
                 with self.page.expect_download(timeout=timeout_ms) as download_info:
                     locator.click(timeout=5000)
                 download = download_info.value
@@ -593,7 +1207,6 @@ class MyHubBrowser:
                 downloaded = destination.is_file() and destination.stat().st_size > 0
             except PlaywrightTimeoutError as exc:
                 download_error = f"evento Download não ocorreu: {exc}"
-                # Alguns cartões expõem data/blob/href em vez de um evento de download.
                 downloaded = self._save_href_content(href, destination)
             except Exception as exc:
                 download_error = f"falha ao clicar/baixar: {exc}"
@@ -601,65 +1214,50 @@ class MyHubBrowser:
                 downloaded = self._save_href_content(href, destination)
 
             if not downloaded or not destination.exists():
-                attempts.append({
-                    "candidate": index,
-                    "result": "download_failed",
-                    "label": label[:180],
-                    "error": download_error or "nenhum arquivo foi salvo",
-                })
+                attempts.append({"candidate": index, "result": "download_failed", "label": label[:180],
+                                 "error": download_error or "nenhum arquivo foi salvo"})
                 continue
 
             hinted_suffix = destination.suffix.lower()
             actual_ext = self._sniff_extension(destination, hinted_suffix or hint_ext)
             if actual_ext not in {".svg", ".json"}:
-                attempts.append({
-                    "candidate": index,
-                    "result": "unsupported_or_invalid_file",
-                    "filename": destination.name,
-                    "detected_extension": actual_ext,
-                    "error": "o conteúdo baixado não pôde ser identificado como SVG ou JSON válido",
-                })
+                attempts.append({"candidate": index, "result": "unsupported_or_invalid_file",
+                                 "filename": destination.name, "detected_extension": actual_ext,
+                                 "error": "o conteúdo baixado não pôde ser identificado como SVG ou JSON válido"})
                 destination.unlink(missing_ok=True)
                 continue
-
             valid, validation_message = self._validate_download(destination, actual_ext)
             if not valid:
-                attempts.append({
-                    "candidate": index,
-                    "result": "invalid_file",
-                    "filename": destination.name,
-                    "detected_extension": actual_ext,
-                    "error": validation_message,
-                })
+                attempts.append({"candidate": index, "result": "invalid_file", "filename": destination.name,
+                                 "detected_extension": actual_ext, "error": validation_message})
                 destination.unlink(missing_ok=True)
                 continue
-
             if destination.suffix.lower() != actual_ext:
                 renamed = destination.with_suffix(actual_ext)
                 if renamed.exists():
                     renamed = download_dir / f"{renamed.stem}_{counter}{renamed.suffix}"
                 destination.replace(renamed)
                 destination = renamed
-
-            dedupe_key = hashlib.sha256(destination.read_bytes()).hexdigest()
+            if actual_ext == ".svg":
+                try:
+                    canonical = ET.canonicalize(
+                        xml_data=destination.read_text(encoding="utf-8-sig"), strip_text=True
+                    )
+                except Exception:
+                    canonical = destination.read_text(encoding="utf-8-sig").strip()
+                dedupe_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            else:
+                dedupe_key = hashlib.sha256(destination.read_bytes()).hexdigest()
             if dedupe_key in seen_files:
                 attempts.append({"candidate": index, "result": "duplicate", "filename": destination.name})
+                destination.unlink(missing_ok=True)
                 continue
             seen_files.add(dedupe_key)
-            saved.append({
-                "filename": destination.name,
-                "path": str(destination),
-                "source": "myhub_download",
-                "url": href,
-            })
+            saved.append({"filename": destination.name, "path": str(destination),
+                          "source": "myhub_download", "url": href})
             missing.discard(actual_ext)
-            attempts.append({
-                "candidate": index,
-                "result": "downloaded",
-                "filename": destination.name,
-                "detected_extension": actual_ext,
-                "validation": validation_message,
-            })
+            attempts.append({"candidate": index, "result": "downloaded", "filename": destination.name,
+                             "detected_extension": actual_ext, "validation": validation_message})
             logging.info("Anexo MyHub baixado e validado: %s (%s)", destination.name, actual_ext)
             if not missing and not force_all:
                 break
@@ -671,9 +1269,26 @@ class MyHubBrowser:
                                  download_dir: Path | None = None, force_all_downloads: bool = False) -> dict[str, Any]:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Prompt vazio.")
+
+        original_url = self.page.url
+        original_pages = set(self.context.pages) if self.context else {self.page}
+
+        # Fecha um code pane anterior para que nunca confundamos o artefato
+        # anterior com a saída da solicitação atual.
+        try:
+            close_button = self.page.locator(
+                'aside button[aria-label="Fechar painel"], aside button[title="Fechar painel"]'
+            ).last
+            if close_button.count() and close_button.is_visible():
+                close_button.click(timeout=1500)
+                self.page.wait_for_timeout(150)
+        except Exception:
+            logging.debug("Não havia painel lateral anterior para fechar.")
+
         box = self.composer()
         before_count = self._assistant_messages().count()
         previous = self.assistant_text()
+        before_panel_signature = self._code_panel_capture().get("signature", "")
         try:
             box.fill(prompt)
         except Exception:
@@ -696,48 +1311,95 @@ class MyHubBrowser:
         logging.info("Prompt enviado; aguardando resposta.")
         deadline = time.monotonic() + int(self.cfg["timeouts"]["response_seconds"])
         stable_seconds = float(self.cfg["timeouts"]["stable_seconds"])
-        last_text = ""
+        last_signature = ""
         stable_at: float | None = None
-        seen_new_message = False
-        capture: dict[str, Any] = {"text": "", "code_blocks": []}
+        seen_new_response = False
+        capture: dict[str, Any] = {"text": "", "code_blocks": [], "has_attachment": False}
+        panel_changed = False
+
         while time.monotonic() < deadline:
             self.page.wait_for_timeout(800)
             capture = self.assistant_capture()
             current = str(capture.get("text", "")).strip()
             current_count = self._assistant_messages().count()
-            if current_count > before_count or (current and current != previous):
-                seen_new_message = True
-            if seen_new_message and (current or capture.get("code_blocks") or capture.get("has_attachment")):
+            panel = capture.get("code_panel") or {}
+            panel_signature = str(panel.get("signature", ""))
+            panel_changed = bool(panel_signature and panel_signature != before_panel_signature)
+            panel_blocks = panel.get("code_blocks", [])
+            effective_blocks = self._merge_code_blocks(
+                capture.get("code_blocks", []), panel_blocks if panel_changed else []
+            )
+            if current_count > before_count or (current and current != previous) or panel_changed:
+                seen_new_response = True
+            if seen_new_response and (current or effective_blocks or capture.get("has_attachment")):
                 signature = "\n".join([
                     current,
-                    *[str(x.get("content", "")) for x in capture.get("code_blocks", [])],
+                    *[str(item.get("language", "")) + "\n" + str(item.get("content", "")) for item in effective_blocks],
                     "[anexo]" if capture.get("has_attachment") else "",
-                ]).strip() or "[anexo sem texto]"
-                if signature == last_text:
+                ]).strip() or "[resposta sem texto]"
+                if signature == last_signature:
                     if stable_at is None:
                         stable_at = time.monotonic()
                 else:
-                    last_text = signature
+                    last_signature = signature
                     stable_at = None
                 if (not self.generating() and stable_at is not None
                         and time.monotonic() - stable_at >= stable_seconds):
+                    # Algumas respostas do MyHub exibem um resumo na conversa
+                    # e montam o code pane lateral alguns segundos depois.
+                    # Quando o resumo anuncia JSON/SVG, damos uma pequena janela
+                    # extra para capturar o painel antes de finalizar o job.
+                    announces_code = bool(re.search(r"\b(json|svg|code|codigo|arquivo)\b", current, re.I))
+                    has_expected_payload = bool(effective_blocks or capture.get("has_attachment"))
+                    grace = float(self.cfg.get("timeouts", {}).get("code_panel_grace_seconds", 5))
+                    if announces_code and not has_expected_payload and time.monotonic() - stable_at < grace:
+                        continue
+                    expected_exts = self._expected_extensions(expected_outputs)
+                    has_code_download = False
+                    try:
+                        has_code_download = bool(self.page.locator(
+                            '[data-streamdown="code-block"] [data-streamdown="code-block-download-button"]'
+                        ).count())
+                    except Exception:
+                        pass
+                    has_valid_svg = self._has_valid_inline_svg({"text": current, "code_blocks": effective_blocks})
+                    incomplete_svg = (".svg" in expected_exts and not has_valid_svg
+                                      and bool(effective_blocks or capture.get("has_attachment") or announces_code))
+                    artifact_grace = float(self.cfg.get("timeouts", {}).get("artifact_completion_grace_seconds", 15))
+                    if incomplete_svg and time.monotonic() - stable_at < artifact_grace:
+                        continue
                     break
         else:
-            if not last_text:
+            if not last_signature:
                 raise PlaywrightTimeoutError(
                     "Tempo esgotado aguardando a resposta. Confira a janela do MyHub e os seletores."
                 )
 
         capture = self.assistant_capture() or capture
+        panel = capture.get("code_panel") or {}
+        final_panel_signature = str(panel.get("signature", ""))
+        panel_changed = bool(final_panel_signature and final_panel_signature != before_panel_signature)
+        capture["code_blocks"] = self._merge_code_blocks(
+            capture.get("code_blocks", []),
+            panel.get("code_blocks", []) if panel_changed else [],
+        )
+        capture["code_panel_used"] = panel_changed
+        if panel_changed:
+            capture["code_panel_title"] = panel.get("title", "")
+
         if download_dir is not None and expected_outputs:
             attachments, diagnostics = self._collect_downloads(
-                expected_outputs, Path(download_dir), capture, force_all=force_all_downloads
+                expected_outputs, Path(download_dir), capture, force_all=force_all_downloads, prompt=prompt,
             )
             capture["attachments"] = attachments
             capture["attachment_diagnostics"] = diagnostics
         else:
             capture["attachments"] = []
             capture["attachment_diagnostics"] = []
+
+        # A recusa pode abrir a aba de Geração de Imagens. Fecha popups da solicitação
+        # e, se houve navegação na própria aba, retorna à conversa original.
+        self._cleanup_generation_tabs(original_pages, original_url)
         self.last_capture = capture
         return capture
 

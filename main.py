@@ -97,7 +97,7 @@ def _process_job_with_client(job: dict[str, Any], client: MyHubBrowser) -> Path 
         purpose=str(job.get("purpose", "")),
     )
 
-    save_result(
+    saved = save_result(
         folder,
         {k: v for k, v in job.items() if not k.startswith("_")},
         capture,
@@ -107,8 +107,22 @@ def _process_job_with_client(job: dict[str, Any], client: MyHubBrowser) -> Path 
         chat_url=final_url,
         selected_model=selected_model,
     )
+    artifacts = saved.get("artifacts", [])
+    preview_count = sum(1 for item in artifacts if item.get("source") == "myhub_preview")
+    download_count = sum(1 for item in artifacts if item.get("source") == "myhub_download")
+    code_count = sum(1 for item in artifacts if item.get("source") in {"assistant_message", "myhub_code_panel", "code_block"})
     print(f"Resposta recebida: {len(str(capture.get('text', '')))} caracteres", flush=True)
-    print(f"Blocos de código: {len(capture.get('code_blocks', []))}; downloads: {len(capture.get('attachments', []))}", flush=True)
+    print(f"Artefatos válidos: {len(artifacts)} (código: {code_count}; previews: {preview_count}; downloads: {download_count})", flush=True)
+    print(f"Blocos de código capturados: {len(capture.get('code_blocks', []))}; anexos processados: {len(capture.get('attachments', []))}", flush=True)
+    rejected = saved.get("rejected_artifacts", [])
+    if rejected:
+        print(f"Artefatos rejeitados: {len(rejected)}", flush=True)
+        for item in rejected[:5]:
+            name = item.get("filename") or "arquivo sem nome"
+            reason = item.get("validation") or "conteúdo inválido/incompleto"
+            print(f"  - {name}: {reason}", flush=True)
+    if capture.get("code_panel_used"):
+        print(f"Painel lateral de código capturado: {capture.get('code_panel_title') or 'sem título'}", flush=True)
     print("Resultado salvo em:", folder, flush=True)
     return folder
 
