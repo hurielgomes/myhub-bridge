@@ -62,13 +62,37 @@ class MyHubBrowser:
                 continue
         return None
 
+    def _login_screen_detected(self) -> bool:
+        """Detecta login por sinais estruturais, não por palavras soltas da conversa.
+
+        O seletor genérico `text=Entrar` pode coincidir com conteúdo de mensagens
+        antigas e provocar falso positivo apenas em determinados chats.
+        """
+        if not self.page:
+            return True
+        try:
+            from urllib.parse import urlparse
+            path = urlparse(self.page.url).path.lower().rstrip("/")
+            if path in {"/login", "/signin", "/sign-in", "/auth", "/entrar"}:
+                return True
+        except Exception:
+            pass
+        structural = [
+            "input[type='password']",
+            "input[autocomplete='current-password']",
+            "form[action*='login' i] input",
+        ]
+        return self.visible(structural) is not None
+
     def ensure_login(self, *, interactive: bool = True) -> None:
-        indicators = self.cfg["selectors"].get("login_indicators", [])
-        if self.visible(indicators):
+        if self._login_screen_detected():
             if not interactive:
-                raise RuntimeError("O MyHub solicita login. Execute login.bat, autentique-se e tente novamente.")
+                raise RuntimeError(
+                    f"O MyHub abriu uma tela de autenticação ({self.page.url}). "
+                    "Execute login.bat, autentique-se e tente novamente."
+                )
             input("O MyHub parece solicitar login. Entre na conta na janela e pressione ENTER aqui...")
-        if self.visible(indicators):
+        if self._login_screen_detected():
             raise RuntimeError("A página ainda parece estar na tela de login.")
 
     def navigate(self, chat_url: str | None = None) -> None:
@@ -79,6 +103,64 @@ class MyHubBrowser:
         if self.page.url.rstrip("/") != target.rstrip("/"):
             self.page.goto(target, wait_until="domcontentloaded")
             self.page.wait_for_timeout(500)
+
+    def start_new_chat(self) -> None:
+        """Aciona a ação real de novo chat e confirma tela vazia antes do envio."""
+        if not self.page:
+            raise RuntimeError("Navegador MyHub ainda não foi iniciado.")
+
+        # No MyHub, o link de criação de conversa aponta para /chat.
+        selectors = [
+            '[data-slot="sidebar-header"] a[href="/chat"]',
+            'a[href="/chat"]',
+        ]
+        clicked = False
+        for selector in selectors:
+            try:
+                links = self.page.locator(selector)
+                for index in range(links.count()):
+                    link = links.nth(index)
+                    if link.is_visible():
+                        link.click(timeout=5000)
+                        clicked = True
+                        break
+                if clicked:
+                    break
+            except Exception:
+                continue
+
+        if not clicked:
+            raise RuntimeError(
+                "Não foi possível localizar o comando de nova conversa do MyHub. "
+                "Envio cancelado; nenhuma mensagem foi enviada ao chat anterior."
+            )
+
+        from urllib.parse import urlparse
+        try:
+            self.page.wait_for_url(
+                lambda url: urlparse(str(url)).path.rstrip("/") == "/chat",
+                timeout=10000,
+            )
+        except Exception:
+            pass
+        self.page.wait_for_timeout(800)
+
+        path = urlparse(self.page.url).path.rstrip("/")
+        if path != "/chat":
+            raise RuntimeError(
+                f"O MyHub não confirmou uma conversa nova (URL atual: {self.page.url}). "
+                "Envio cancelado para proteger o roteiro anterior."
+            )
+
+        box = self.composer()
+        try:
+            content = (box.input_value() or "").strip()
+        except Exception:
+            content = (box.text_content() or "").strip()
+        if content:
+            raise RuntimeError(
+                "A tela de nova conversa não está vazia. Envio cancelado por segurança."
+            )
 
     def composer(self):
         candidates = self.cfg["selectors"].get("composer", []) + [
@@ -561,13 +643,24 @@ class MyHubBrowser:
                     const combined = [text, el.getAttribute('aria-label') || '', el.getAttribute('title') || ''].join(' ');
                     const match = combined.match(/[^\s"'<>]+\.(?:svg|json|xml)/i);
                     const titleSpan = spans.find(value => value && !/^(svg|json|xml)$/i.test(value)) || '';
+                    const versionBadge = spans.find(value => /^v\d+$/i.test(value)) || '';
+                    const versionMatch = (versionBadge || text).match(/\bv(\d+)\b/i);
+                    const version = versionMatch ? Number(versionMatch[1]) : null;
+                    const isCurrent = spans.some(value => /^atual$/i.test(value)) ||
+                      [...el.querySelectorAll('span')].some(node => /bg-emerald|text-emerald/i.test(String(node.className || '')));
+                    const versionBaseTitle = norm(titleSpan
+                      .replace(/\s*v\d+(?:\s*atual)?$/i, '')
+                      .replace(/\s*atual$/i, ''));
                     return {
                         tag: el.tagName.toLowerCase(), href: el.getAttribute('href') || '',
                         download: el.getAttribute('download') || '',
                         aria: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '',
                         text: text.slice(0,240), parentText: parentText.slice(0,240),
                         filename: match ? match[0] : '',
-                        cardTitle: titleSpan || norm(el.getAttribute('title') || ''),
+                        cardTitle: versionBaseTitle || titleSpan || norm(el.getAttribute('title') || ''),
+                        versionBaseTitle: versionBaseTitle,
+                        cardVersion: version,
+                        isCurrent: !!isCurrent,
                         fileType: fileType.toLowerCase(),
                         testid: el.getAttribute('data-testid') || '',
                         cls: (typeof el.className === 'string' ? el.className : '').slice(0,180),
@@ -1013,6 +1106,59 @@ class MyHubBrowser:
         except Exception:
             logging.exception("Falha ao retornar ao chat após redirecionamento de imagens.")
 
+    @staticmethod
+    def _select_latest_version_candidates(candidates):
+        """Keeps only the current/latest version of each versioned MyHub card.
+
+        MyHub can leave v1 and v2 cards visible in the same assistant message.
+        If one is explicitly marked "Atual", it wins; otherwise the highest
+        numeric version wins. Different card titles remain independent files.
+        """
+        groups: dict[tuple[str, str], list[tuple[int, Any, dict[str, Any]]]] = {}
+        passthrough = []
+        for position, (locator, original_info) in enumerate(candidates):
+            info = dict(original_info)
+            version = info.get("cardVersion")
+            try:
+                version = int(version) if version is not None else None
+            except (TypeError, ValueError):
+                version = None
+            base = str(info.get("versionBaseTitle") or info.get("cardTitle") or "").strip()
+            if version is None or not base:
+                passthrough.append((position, locator, info))
+                continue
+            file_type = str(info.get("fileType") or Path(str(info.get("filename") or "")).suffix).lower()
+            key = (re.sub(r"\s+", " ", base).casefold(), file_type)
+            groups.setdefault(key, []).append((position, locator, info))
+
+        kept = list(passthrough)
+        skipped: list[dict[str, Any]] = []
+        for key, group in groups.items():
+            if len(group) == 1:
+                kept.append(group[0])
+                continue
+            current = [item for item in group if bool(item[2].get("isCurrent"))]
+            pool = current or group
+            max_version = max(int(item[2].get("cardVersion") or 0) for item in pool)
+            winners = [item for item in pool if int(item[2].get("cardVersion") or 0) == max_version]
+            # Se a UI expuser mais de um candidato empatado como Atual, mantém
+            # apenas o último da lista (que normalmente é o card visual mais recente).
+            winner = winners[-1]
+            kept.append(winner)
+            for item in group:
+                if item is winner:
+                    continue
+                info = item[2]
+                skipped.append({
+                    "title": info.get("cardTitle", ""),
+                    "version": info.get("cardVersion"),
+                    "current": bool(info.get("isCurrent")),
+                    "selected_version": winner[2].get("cardVersion"),
+                    "result": "stale_version_skipped",
+                })
+        kept.sort(key=lambda item: item[0])
+        return [(locator, info) for _position, locator, info in kept], skipped
+
     def _collect_downloads(self, expected_outputs: list[str] | None, download_dir: Path,
                            capture: dict[str, Any], *, force_all: bool = False,
                            prompt: str | None = None) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
@@ -1056,6 +1202,10 @@ class MyHubBrowser:
                 return saved, diagnostics + [{"capture": "code_block_downloads_complete", "count": len(saved)}]
         candidates, attachment_diagnostics = self._attachment_candidates()
         diagnostics.extend(attachment_diagnostics)
+        candidates, skipped_versions = self._select_latest_version_candidates(candidates)
+        diagnostics.extend({"version_selection": item} for item in skipped_versions)
+        if skipped_versions:
+            logging.info("MyHub: versões antigas ignoradas; mantendo somente versão atual/mais recente: %s", skipped_versions)
         if not candidates:
             # A resposta pode trazer cartões logo após o texto. Uma janela curta é
             # suficiente; não bloqueia 14–18 s quando o código inline já foi capturado.

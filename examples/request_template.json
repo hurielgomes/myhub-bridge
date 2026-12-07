@@ -6,6 +6,10 @@
   "model": null,
   "manual_model_selection": false,
   "prompt": "Descreva aqui a solicitação. Peça para devolver cada arquivo em um bloco de código separado e indicar a linguagem correta (json, svg, python etc.).",
-  "expected_outputs": ["personagem.svg", "personagem.json"],
-  "metadata": {}
+  "expected_outputs": [
+    "personagem.svg",
+    "personagem.json"
+  ],
+  "metadata": {},
+  "conversation_mode": "reuse"
 }

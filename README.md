@@ -43,7 +43,8 @@ Campos:
 
 - `id`: nome usado para organizar o resultado.
 - `project` e `purpose`: identificação legível do trabalho.
-- `chat_key`: identifica a conversa persistente. Use a mesma chave para continuar o mesmo assunto e outra chave para separar projetos/finalidades.
+- `chat_key`: identifica a conversa lógica. Por padrão, a mesma chave continua a conversa registrada.
+- `conversation_mode`: opcional; `reuse` (padrão) reutiliza a conversa registrada, enquanto `new` solicita explicitamente uma conversa vazia. No modo `new`, o Bridge cria uma chave física exclusiva no registro, preservando conversas anteriores associadas à chave lógica.
 - `model`: deixe `null` para usar o modelo atualmente selecionado no MyHub. Para escolher um modelo manualmente durante a execução, informe o nome e use `"manual_model_selection": true`. A seleção automática de um modelo específico depende dos seletores reais da interface e ainda precisa ser configurada/testada.
 - `manual_model_selection`: quando `true`, pausa com o navegador aberto para você escolher o modelo na interface antes do envio. Se for um chat novo e `model` estiver `null`, o Bridge também pergunta qual nome deve registrar.
 - `prompt`: instruções enviadas ao MyHub. Em arquivos TXT, todo o conteúdo do arquivo é o prompt.
@@ -87,7 +88,7 @@ O registro `data/chat_registry.json` associa `chat_key` à URL real da conversa.
 - `fabrica_videos__m1_recursos_visuais`
 - `fabrica_videos__m2_dioramas`
 
-A persistência depende de o MyHub manter a conversa acessível pela mesma URL. A primeira execução com cada chave precisa terminar com sucesso para registrar o endereço. Não execute duas instâncias simultaneamente usando o mesmo perfil Chromium.
+A persistência depende de o MyHub manter a conversa acessível pela mesma URL. A primeira execução com cada chave precisa terminar com sucesso para registrar o endereço. No modo `new`, o Bridge aciona o link de criação de chat e valida URL, campo vazio e ausência de mensagens antes de enviar. Se não conseguir confirmar uma conversa nova, interrompe o job sem enviar o prompt. Não execute duas instâncias simultaneamente usando o mesmo perfil Chromium.
 
 ## Seleção de modelo
 

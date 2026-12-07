@@ -45,10 +45,14 @@ def output_path(job_id: str) -> Path:
 
 def _process_job_with_client(job: dict[str, Any], client: MyHubBrowser) -> Path | None:
     prompt = job["prompt"]
-    chat_key = str(job["chat_key"])
+    requested_chat_key = str(job["chat_key"])
+    conversation_mode = str(job.get("conversation_mode", "reuse")).strip().lower()
+    if conversation_mode not in {"reuse", "new"}:
+        raise ValueError("conversation_mode deve ser 'reuse' ou 'new'.")
     model = job.get("model")
     chat_store = ChatStore(ROOT / CFG["paths"].get("chat_registry", "data/chat_registry.json"))
-    chat_record = chat_store.get(chat_key)
+    # No modo new, nunca consulta nem abre a conversa antiga associada à chave lógica.
+    chat_record = chat_store.get(requested_chat_key) if conversation_mode == "reuse" else None
     chat_url = chat_record.get("url") if chat_record else None
     saved_model = chat_record.get("model") if chat_record else None
     selected_model = str(model) if model else saved_model
@@ -56,12 +60,16 @@ def _process_job_with_client(job: dict[str, Any], client: MyHubBrowser) -> Path 
     print("\n========== NOVA SOLICITAÇÃO ==========", flush=True)
     print(f"Projeto: {job.get('project')}", flush=True)
     print(f"Finalidade: {job.get('purpose')}", flush=True)
-    print(f"Conversa: {chat_key} ({'existente' if chat_url else 'nova'})", flush=True)
+    print(f"Conversa: {requested_chat_key} ({'existente' if chat_url else 'nova'})", flush=True)
+    print(f"Modo de conversa: {conversation_mode}", flush=True)
     print(f"Modelo: {model or (saved_model or 'padrão atual do MyHub')}", flush=True)
 
-    # Reaproveita Chromium/Playwright. Apenas navega entre os chats.
+    # Reaproveita Chromium/Playwright. No modo new, vai à página inicial e
+    # aciona explicitamente a criação de uma conversa vazia.
     client.navigate(chat_url or CFG["url"])
     client.ensure_login(interactive=False)
+    if conversation_mode == "new":
+        client.start_new_chat()
 
     if model:
         # O modelo selecionado no site pode persistir entre chats/sessões e não é
@@ -89,6 +97,10 @@ def _process_job_with_client(job: dict[str, Any], client: MyHubBrowser) -> Path 
     final_url = client.current_url
     if not final_url:
         raise RuntimeError("O navegador não informou a URL da conversa.")
+    chat_key = requested_chat_key
+    if conversation_mode == "new":
+        unique_suffix = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        chat_key = f"{requested_chat_key}__new_{unique_suffix}"
     chat_store.save(
         chat_key,
         final_url,

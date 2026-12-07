@@ -57,9 +57,15 @@ def _filename_from_block(block: dict[str, Any], index: int, language: str) -> st
 def _content_digest(content: str, language: str, filename: str) -> str:
     """Hash canônico: elimina diferenças de formatação entre preview e code block."""
     normalized = str(content or "").strip()
-    if str(language).lower() == "svg" or Path(filename).suffix.lower() == ".svg":
+    suffix = Path(filename).suffix.lower()
+    if str(language).lower() == "svg" or suffix == ".svg":
         try:
             normalized = ET.canonicalize(xml_data=normalized, strip_text=True)
+        except Exception:
+            pass
+    elif str(language).lower() in {"json", "jsonc"} or suffix == ".json":
+        try:
+            normalized = json.dumps(json.loads(normalized), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         except Exception:
             pass
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
@@ -96,6 +102,36 @@ def _validate_content(content: str, language: str, filename: str) -> tuple[bool 
         return None, "código Python salvo como dado; não executado", ".py"
     return None, "não foi aplicada validação específica", suffix or EXTENSIONS.get(lang, ".txt")
 
+
+
+def _extract_json_document(text: str) -> str | None:
+    """Extrai um documento JSON completo escrito diretamente na mensagem.
+
+    A direção de arte do M1 pode chegar como texto normal (sem code block e
+    sem cartão de anexo). Quando o job declara expected_outputs=["json"],
+    a mensagem deve ser tratada como candidato a artefato estruturado.
+    """
+    source = str(text or "").strip().lstrip("\ufeff")
+    if not source:
+        return None
+    decoder = json.JSONDecoder()
+    found: list[tuple[int, str]] = []
+    for index, char in enumerate(source):
+        if char not in "[{":
+            continue
+        try:
+            value, end = decoder.raw_decode(source[index:])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(value, (dict, list)):
+            continue
+        fragment = source[index:index + end].strip()
+        # Evita capturar pequenos exemplos JSON embutidos em uma explicação
+        # quando há um objeto/lista maior que representa a resposta real.
+        found.append((len(fragment), json.dumps(value, ensure_ascii=False, indent=2)))
+    if not found:
+        return None
+    return max(found, key=lambda item: item[0])[1]
 
 
 def _extract_json_sidecar(text: str) -> str | None:
@@ -163,10 +199,12 @@ def save_result(output_dir: Path, request: dict[str, Any], capture: dict[str, An
             "priority": 3 if named else 1,
         })
 
-    # O sidecar de animação do M1 pode vir como JSON avulso na mensagem,
-    # logo depois de </svg>, sem estar dentro de um bloco de código.
+    # JSON pode chegar em dois formatos diferentes:
+    # (1) sidecar M1 solto após </svg>; (2) documento principal de direção de
+    # arte/roteiro como texto comum na mensagem, sem code block ou cartão.
     expected_outputs = {str(item).lower().lstrip(".") for item in (request.get("expected_outputs") or [])}
-    wants_sidecar = bool(expected_outputs.intersection({"json_sidecar", "sidecar", "json"}))
+    wants_sidecar = bool(expected_outputs.intersection({"json_sidecar", "sidecar"}))
+    wants_json_document = "json" in expected_outputs and not wants_sidecar
     if wants_sidecar:
         sidecar = _extract_json_sidecar(response_text)
         if sidecar:
@@ -176,6 +214,25 @@ def save_result(output_dir: Path, request: dict[str, Any], capture: dict[str, An
                     "filename": "animacao_sidecar.json", "language": "json",
                     "content": sidecar, "source": "assistant_message_loose_json",
                     "valid": True, "validation": validation, "priority": 3,
+                })
+    elif wants_json_document:
+        document = _extract_json_document(response_text)
+        if document:
+            purpose = str(request.get("purpose") or "").casefold()
+            metadata = request.get("metadata") if isinstance(request.get("metadata"), dict) else {}
+            pipeline_stage = str(metadata.get("pipeline_stage") or "").casefold()
+            if "direcao_arte" in purpose or "direcao_arte" in pipeline_stage or "direção de arte" in purpose:
+                filename = "direcao_arte.json"
+            elif "roteiro" in purpose or "roteiro" in pipeline_stage:
+                filename = "roteiro_estruturado.json"
+            else:
+                filename = "resposta_estruturada.json"
+            valid, validation, extension = _validate_content(document, "json", filename)
+            if valid:
+                candidates.append({
+                    "filename": filename, "language": "json",
+                    "content": document, "source": "assistant_message_loose_json_document",
+                    "valid": True, "validation": validation, "priority": 2,
                 })
 
     for index, attachment in enumerate(capture.get("attachments", []) or [], start=1):
