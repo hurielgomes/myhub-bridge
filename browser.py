@@ -94,7 +94,6 @@ class MyHubBrowser:
             input("O MyHub parece solicitar login. Entre na conta na janela e pressione ENTER aqui...")
         if self._login_screen_detected():
             raise RuntimeError("A página ainda parece estar na tela de login.")
-
     def navigate(self, chat_url: str | None = None) -> None:
         """Navega para outro chat sem reiniciar Playwright/Chromium."""
         target = chat_url or self.cfg["url"]
@@ -105,51 +104,58 @@ class MyHubBrowser:
             self.page.wait_for_timeout(500)
 
     def start_new_chat(self) -> None:
-        """Aciona a ação real de novo chat e confirma tela vazia antes do envio."""
+        """Abre explicitamente um chat vazio e valida o estado antes do envio.
+
+        O HTML inspecionado do MyHub apresenta o link de criação como a[href="/chat"]
+        no cabeçalho da lista de conversas. Não basta navegar para a URL base:
+        a aplicação pode restaurar a conversa anterior automaticamente.
+        """
         if not self.page:
             raise RuntimeError("Navegador MyHub ainda não foi iniciado.")
 
-        # No MyHub, o link de criação de conversa aponta para /chat.
-        selectors = [
-            '[data-slot="sidebar-header"] a[href="/chat"]',
-            'a[href="/chat"]',
-        ]
+        # Prioriza o link visível "Chat" no cabeçalho da barra lateral, que no
+        # HTML observado aponta para /chat (ação de iniciar conversa).
+        candidates = self.page.locator('a[href="/chat"]').filter(
+            has=self.page.locator("text=Chat")
+        )
         clicked = False
-        for selector in selectors:
-            try:
-                links = self.page.locator(selector)
-                for index in range(links.count()):
-                    link = links.nth(index)
-                    if link.is_visible():
-                        link.click(timeout=5000)
-                        clicked = True
-                        break
-                if clicked:
+        try:
+            for index in range(candidates.count()):
+                item = candidates.nth(index)
+                if item.is_visible():
+                    item.click(timeout=5000)
+                    clicked = True
                     break
-            except Exception:
-                continue
+        except Exception:
+            clicked = False
+
+        if not clicked:
+            # Fallback conservador: tenta o link exato no cabeçalho da sidebar.
+            fallback = self.page.locator('[data-slot="sidebar-header"] a[href="/chat"]').first
+            if fallback.count() and fallback.is_visible():
+                fallback.click(timeout=5000)
+                clicked = True
 
         if not clicked:
             raise RuntimeError(
-                "Não foi possível localizar o comando de nova conversa do MyHub. "
-                "Envio cancelado; nenhuma mensagem foi enviada ao chat anterior."
+                "Não foi possível acionar 'Chat' para iniciar uma conversa nova. "
+                "Nenhum prompt foi enviado; confira a interface do MyHub."
             )
 
-        from urllib.parse import urlparse
         try:
-            self.page.wait_for_url(
-                lambda url: urlparse(str(url)).path.rstrip("/") == "/chat",
-                timeout=10000,
-            )
+            self.page.wait_for_url(lambda url: url.path.rstrip("/") == "/chat", timeout=10000)
         except Exception:
             pass
-        self.page.wait_for_timeout(800)
+        self.page.wait_for_timeout(700)
 
+        # Se o MyHub redirecionar para uma conversa antiga, interrompe antes de
+        # enviar qualquer conteúdo nela.
+        from urllib.parse import urlparse
         path = urlparse(self.page.url).path.rstrip("/")
         if path != "/chat":
             raise RuntimeError(
                 f"O MyHub não confirmou uma conversa nova (URL atual: {self.page.url}). "
-                "Envio cancelado para proteger o roteiro anterior."
+                "Nenhum prompt foi enviado para evitar misturar roteiros."
             )
 
         box = self.composer()
@@ -159,8 +165,17 @@ class MyHubBrowser:
             content = (box.text_content() or "").strip()
         if content:
             raise RuntimeError(
-                "A tela de nova conversa não está vazia. Envio cancelado por segurança."
+                "A tela de nova conversa abriu com o campo de mensagem preenchido. "
+                "Envio cancelado por segurança."
             )
+
+        if self._assistant_messages().count() > 0:
+            raise RuntimeError(
+                "A tela aberta ainda contém mensagens de uma conversa anterior. "
+                "Envio cancelado por segurança."
+            )
+
+        logging.info("Nova conversa confirmada; campo vazio e sem mensagens anteriores.")
 
     def composer(self):
         candidates = self.cfg["selectors"].get("composer", []) + [
@@ -450,6 +465,7 @@ class MyHubBrowser:
     MODEL_LABELS = {
         "GPT-6 Luna": ["GPT-6 Luna"],
         "Claude Haiku 5.5": ["Claude Haiku 5.5"],
+        "Claude Sonnet 5.5": ["Claude Sonnet 5.5"],
         "Gemini 2.5 Flash": ["Gemini 2.5 Flash"],
         "Gemini 3.8 Flash": ["Gemini 3.8 Flash"],
         "DeepSeek v4 Flash": ["DeepSeek v4 Flash", "Deepseak v4 Flash", "DeepSeek V4 Flash"],
@@ -469,7 +485,13 @@ class MyHubBrowser:
         return [str(model_name).strip()]
 
     def _current_model_trigger(self):
-        """Localiza o botão do modelo atualmente exibido no cabeçalho do chat."""
+        """Localiza o seletor do modelo no cabeçalho do chat."""
+        try:
+            direct = self.page.locator('[data-tour="model-selector"]').first
+            if direct.count() and direct.is_visible():
+                return direct
+        except Exception:
+            pass
         names = [variant for variants in self.MODEL_LABELS.values() for variant in variants]
         # O seletor fica no cabeçalho; restringimos por texto conhecido para não clicar
         # em menções ao nome do modelo dentro do histórico da conversa.
@@ -527,6 +549,21 @@ class MyHubBrowser:
             )
         trigger.click()
         self.page.wait_for_timeout(350)
+
+        # O seletor atual do MyHub usa busca para localizar modelos.
+        search = None
+        for locator in (self.page.get_by_placeholder("Buscar modelo...", exact=True),
+                        self.page.locator('input[placeholder="Buscar modelo..."]')):
+            try:
+                candidate = locator.first
+                if candidate.count() and candidate.is_visible():
+                    search = candidate
+                    break
+            except Exception:
+                pass
+        if search:
+            search.fill(variants[0])
+            self.page.wait_for_timeout(700)
 
         option = None
         for variant in variants:
