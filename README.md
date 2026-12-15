@@ -49,6 +49,7 @@ Campos:
 - `manual_model_selection`: quando `true`, pausa com o navegador aberto para você escolher o modelo na interface antes do envio. Se for um chat novo e `model` estiver `null`, o Bridge também pergunta qual nome deve registrar.
 - `prompt`: instruções enviadas ao MyHub. Em arquivos TXT, todo o conteúdo do arquivo é o prompt.
 - `expected_outputs`: documentação do que se espera receber; não força a IA a gerar os arquivos.
+- `attachments`: lista opcional de caminhos absolutos de arquivos locais a anexar ao chat antes do prompt. Aceita até 10 arquivos e 30 MB no total; extensões permitidas: MD, TXT, HTML, JSON, CSS, JS, SVG e imagens comuns. O Bridge usa `input[type=file]` ou os seletores `selectors.file_input` / `selectors.attach_button` configurados em `config.json`.
 
 Execute `processar_inbox.bat` para processar os JSON/TXT que estiverem na pasta `inbox`. Os pedidos são movidos para `processed` após a execução ou para `failed` quando ocorre erro. Para monitorar a pasta continuamente, execute `monitorar_inbox.bat`; esse modo envia sem confirmação porque o próprio monitoramento contínuo já é uma autorização operacional. Não deixe arquivos de teste ou rascunhos na `inbox` enquanto o monitor estiver ativo.
 
@@ -99,7 +100,7 @@ Esses seletores precisam corresponder aos elementos reais do MyHub. Como ainda n
 ## Limites atuais
 
 - A captura automática de artefatos cobre blocos de código exibidos na resposta. Downloads anexados como cartões/botões do próprio MyHub ainda precisam de inspeção da interface e implementação específica.
-- Upload automático de arquivos de entrada ainda não está habilitado.
+- Upload de arquivos de entrada está disponível quando a interface do MyHub expõe um `input[type=file]`; se a interface mudar, configure `selectors.file_input` e/ou `selectors.attach_button` em `config.json`. O Bridge interrompe o envio se não localizar o controle, sem enviar o prompt sem as referências.
 - A seleção automática do modelo ainda depende dos seletores reais do menu do MyHub.
 - O registro de chats guarda URLs; alterações de rota ou mudanças internas do MyHub podem exigir atualizar o registro.
 - SVG é validado como XML bem-formado, não por comparação visual nem por renderização no motor M1.

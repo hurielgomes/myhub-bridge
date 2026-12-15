@@ -2,13 +2,18 @@
   "url": "https://myhub.ia.br/chat",
   "test_prompt": "Responda somente com esta frase, sem explicações: CONEXÃO COM A FÁBRICA DE VÍDEOS ESTABELECIDA.",
   "browser": {
-    "viewport": {"width": 1440, "height": 950}
+    "viewport": {
+      "width": 1440,
+      "height": 950
+    }
   },
   "timeouts": {
     "response_seconds": 240,
     "stable_seconds": 3
   },
-  "send": {"keyboard": "Enter"},
+  "send": {
+    "keyboard": "Enter"
+  },
   "model_selection": {
     "trigger_selectors": [],
     "option_selectors": [],
@@ -25,7 +30,9 @@
     "composer": [],
     "send_button": [],
     "assistant_messages": [],
-    "stop_generating": []
+    "stop_generating": [],
+    "file_input": [],
+    "attach_button": []
   },
   "paths": {
     "profile": "profiles/myhub",

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 EXTENSIONS = {
-    "json": ".json", "jsonc": ".json", "svg": ".svg", "xml": ".xml", "html": ".html",
+    "json": ".json", "jsonc": ".json", "svg": ".svg", "xml": ".xml", "html": ".html", "htm": ".html",
     "css": ".css", "javascript": ".js", "js": ".js", "typescript": ".ts",
     "ts": ".ts", "python": ".py", "py": ".py", "bash": ".sh", "sh": ".sh",
     "bat": ".bat", "powershell": ".ps1", "ps1": ".ps1", "markdown": ".md",
@@ -97,6 +97,13 @@ def _validate_content(content: str, language: str, filename: str) -> tuple[bool 
             return True, "JSON válido", ".json"
         except Exception as exc:
             return False, f"JSON inválido ou incompleto: {exc}", ".json"
+
+    if lang in {"html", "htm"} or suffix in {".html", ".htm"} or re.search(r"<!doctype\s+html|<html\b", stripped[:20000], re.I):
+        if not re.search(r"<!doctype\s+html|<html\b", stripped, re.I) or not re.search(r"</html>\s*$", stripped, re.I):
+            return False, "documento HTML incompleto (DOCTYPE/HTML de abertura ou fechamento ausente)", ".html"
+        if stripped.lower().count("<script") > stripped.lower().count("</script>"):
+            return False, "documento HTML com blocos script desbalanceados", ".html"
+        return True, "documento HTML completo; execução não testada", ".html"
 
     if lang in {"python", "py"} or suffix == ".py":
         return None, "código Python salvo como dado; não executado", ".py"

@@ -93,6 +93,7 @@ def _process_job_with_client(job: dict[str, Any], client: MyHubBrowser) -> Path 
         expected_outputs=list(outputs),
         download_dir=artifacts_dir if outputs else None,
         force_all_downloads=force_all_downloads,
+        attachments=list(job.get("attachments") or []),
     )
     final_url = client.current_url
     if not final_url:

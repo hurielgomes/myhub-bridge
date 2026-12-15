@@ -1,0 +1,25 @@
+ATUALIZAÇÃO — CAPTURA DE ARTEFATOS HTML DO MYHUB
+
+O que mudou no MyHub Bridge:
+- Reconhece cartões de arquivo cujo tipo aparece como HTML/HTM em um span separado do título.
+- Abre o cartão cena.html e captura o documento real do iframe de preview (srcdoc).
+- Remove apenas o bootstrap auxiliar do Canvas e o Tailwind remoto injetado pelo preview.
+- Valida se o HTML tem DOCTYPE/raiz HTML, fechamento e tags script balanceadas.
+- Continua tratando o código gerado como dado; o Bridge não executa o HTML.
+
+O que mudou na Fábrica:
+- O carregador de artefatos passa a aceitar HTML completo.
+- Quando expected_outputs contém html, o adaptador devolve o conteúdo do artefato validado em vez do resumo curto da mensagem.
+- O prompt do Explainer Code aceita tanto bloco ```html quanto cartão HTML nativo, e proíbe scripts externos/Canvas/Tailwind remoto.
+
+Instalação:
+1. Faça backup das pastas atuais da Fábrica e do MyHub Bridge.
+2. Extraia o ZIP da Fábrica sobre a pasta existente, preservando config.json, banco de dados, projetos, jobs, perfis e demais dados locais.
+3. Extraia o ZIP do Bridge sobre a pasta existente, preservando config.json, perfil Chromium, inbox, processing, processed, failed e logs.
+4. Reinicie a Fábrica e o serviço MyHub Bridge.
+5. Faça um teste com o diretor Agente e o motor Explainer Code. O log deve indicar captura do artefato HTML do Canvas e depois iniciar o QA local.
+
+Observação importante sobre o preview do MyHub:
+O iframe observado usa sandbox="allow-scripts" e srcdoc, mas o HTML importa /core/runtime/* e /node_modules/* por caminhos absolutos. Esses caminhos pertencem ao servidor local da Fábrica, não ao domínio do MyHub. Portanto, a tela branca dentro do preview do MyHub não comprova que o HTML esteja vazio ou quebrado. A validação visual correta deve ocorrer no servidor/runtime local da Fábrica.
+
+O Bridge valida estrutura e captura; o QA do Explainer Code continua responsável por testar a execução/renderização local.

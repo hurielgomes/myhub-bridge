@@ -94,7 +94,6 @@ class MyHubBrowser:
             input("O MyHub parece solicitar login. Entre na conta na janela e pressione ENTER aqui...")
         if self._login_screen_detected():
             raise RuntimeError("A página ainda parece estar na tela de login.")
-
     def navigate(self, chat_url: str | None = None) -> None:
         """Navega para outro chat sem reiniciar Playwright/Chromium."""
         target = chat_url or self.cfg["url"]
@@ -105,51 +104,58 @@ class MyHubBrowser:
             self.page.wait_for_timeout(500)
 
     def start_new_chat(self) -> None:
-        """Aciona a ação real de novo chat e confirma tela vazia antes do envio."""
+        """Abre explicitamente um chat vazio e valida o estado antes do envio.
+
+        O HTML inspecionado do MyHub apresenta o link de criação como a[href="/chat"]
+        no cabeçalho da lista de conversas. Não basta navegar para a URL base:
+        a aplicação pode restaurar a conversa anterior automaticamente.
+        """
         if not self.page:
             raise RuntimeError("Navegador MyHub ainda não foi iniciado.")
 
-        # No MyHub, o link de criação de conversa aponta para /chat.
-        selectors = [
-            '[data-slot="sidebar-header"] a[href="/chat"]',
-            'a[href="/chat"]',
-        ]
+        # Prioriza o link visível "Chat" no cabeçalho da barra lateral, que no
+        # HTML observado aponta para /chat (ação de iniciar conversa).
+        candidates = self.page.locator('a[href="/chat"]').filter(
+            has=self.page.locator("text=Chat")
+        )
         clicked = False
-        for selector in selectors:
-            try:
-                links = self.page.locator(selector)
-                for index in range(links.count()):
-                    link = links.nth(index)
-                    if link.is_visible():
-                        link.click(timeout=5000)
-                        clicked = True
-                        break
-                if clicked:
+        try:
+            for index in range(candidates.count()):
+                item = candidates.nth(index)
+                if item.is_visible():
+                    item.click(timeout=5000)
+                    clicked = True
                     break
-            except Exception:
-                continue
+        except Exception:
+            clicked = False
+
+        if not clicked:
+            # Fallback conservador: tenta o link exato no cabeçalho da sidebar.
+            fallback = self.page.locator('[data-slot="sidebar-header"] a[href="/chat"]').first
+            if fallback.count() and fallback.is_visible():
+                fallback.click(timeout=5000)
+                clicked = True
 
         if not clicked:
             raise RuntimeError(
-                "Não foi possível localizar o comando de nova conversa do MyHub. "
-                "Envio cancelado; nenhuma mensagem foi enviada ao chat anterior."
+                "Não foi possível acionar 'Chat' para iniciar uma conversa nova. "
+                "Nenhum prompt foi enviado; confira a interface do MyHub."
             )
 
-        from urllib.parse import urlparse
         try:
-            self.page.wait_for_url(
-                lambda url: urlparse(str(url)).path.rstrip("/") == "/chat",
-                timeout=10000,
-            )
+            self.page.wait_for_url(lambda url: url.path.rstrip("/") == "/chat", timeout=10000)
         except Exception:
             pass
-        self.page.wait_for_timeout(800)
+        self.page.wait_for_timeout(700)
 
+        # Se o MyHub redirecionar para uma conversa antiga, interrompe antes de
+        # enviar qualquer conteúdo nela.
+        from urllib.parse import urlparse
         path = urlparse(self.page.url).path.rstrip("/")
         if path != "/chat":
             raise RuntimeError(
                 f"O MyHub não confirmou uma conversa nova (URL atual: {self.page.url}). "
-                "Envio cancelado para proteger o roteiro anterior."
+                "Nenhum prompt foi enviado para evitar misturar roteiros."
             )
 
         box = self.composer()
@@ -159,8 +165,17 @@ class MyHubBrowser:
             content = (box.text_content() or "").strip()
         if content:
             raise RuntimeError(
-                "A tela de nova conversa não está vazia. Envio cancelado por segurança."
+                "A tela de nova conversa abriu com o campo de mensagem preenchido. "
+                "Envio cancelado por segurança."
             )
+
+        if self._assistant_messages().count() > 0:
+            raise RuntimeError(
+                "A tela aberta ainda contém mensagens de uma conversa anterior. "
+                "Envio cancelado por segurança."
+            )
+
+        logging.info("Nova conversa confirmada; campo vazio e sem mensagens anteriores.")
 
     def composer(self):
         candidates = self.cfg["selectors"].get("composer", []) + [
@@ -398,7 +413,7 @@ class MyHubBrowser:
 
     def _message_has_download(self, message) -> bool:
         selectors = [
-            "a[download]", "a[href*='.svg' i]", "a[href*='.json' i]",
+            "a[download]", "a[href*='.svg' i]", "a[href*='.json' i]", "a[href*='.html' i]",
             "button[aria-label*='download' i]", "button[aria-label*='baixar' i]",
             "[role='button'][aria-label*='download' i]", "[role='button'][aria-label*='baixar' i]",
             "[data-testid*='attachment' i]", "[data-testid*='file' i]",
@@ -430,7 +445,7 @@ class MyHubBrowser:
                     if card.evaluate("el => !!el.closest('[data-streamdown=\"code-block\"]')"):
                         continue
                     has_file_type = card.evaluate(
-                        "el => [...el.querySelectorAll('span')].some(n => /^(svg|json|xml)$/i.test((n.innerText || n.textContent || '').trim()))"
+                        "el => [...el.querySelectorAll('span')].some(n => /^(svg|json|xml|html|htm)$/i.test((n.innerText || n.textContent || '').trim()))"
                     )
                     if has_file_type:
                         return True
@@ -450,6 +465,7 @@ class MyHubBrowser:
     MODEL_LABELS = {
         "GPT-6 Luna": ["GPT-6 Luna"],
         "Claude Haiku 5.5": ["Claude Haiku 5.5"],
+        "Claude Sonnet 5.5": ["Claude Sonnet 5.5"],
         "Gemini 2.5 Flash": ["Gemini 2.5 Flash"],
         "Gemini 3.8 Flash": ["Gemini 3.8 Flash"],
         "DeepSeek v4 Flash": ["DeepSeek v4 Flash", "Deepseak v4 Flash", "DeepSeek V4 Flash"],
@@ -469,7 +485,13 @@ class MyHubBrowser:
         return [str(model_name).strip()]
 
     def _current_model_trigger(self):
-        """Localiza o botão do modelo atualmente exibido no cabeçalho do chat."""
+        """Localiza o seletor do modelo no cabeçalho do chat."""
+        try:
+            direct = self.page.locator('[data-tour="model-selector"]').first
+            if direct.count() and direct.is_visible():
+                return direct
+        except Exception:
+            pass
         names = [variant for variants in self.MODEL_LABELS.values() for variant in variants]
         # O seletor fica no cabeçalho; restringimos por texto conhecido para não clicar
         # em menções ao nome do modelo dentro do histórico da conversa.
@@ -527,6 +549,21 @@ class MyHubBrowser:
             )
         trigger.click()
         self.page.wait_for_timeout(350)
+
+        # O seletor atual do MyHub usa busca para localizar modelos.
+        search = None
+        for locator in (self.page.get_by_placeholder("Buscar modelo...", exact=True),
+                        self.page.locator('input[placeholder="Buscar modelo..."]')):
+            try:
+                candidate = locator.first
+                if candidate.count() and candidate.is_visible():
+                    search = candidate
+                    break
+            except Exception:
+                pass
+        if search:
+            search.fill(variants[0])
+            self.page.wait_for_timeout(700)
 
         option = None
         for variant in variants:
@@ -592,7 +629,9 @@ class MyHubBrowser:
         extensions = set()
         for item in expected_outputs:
             key = str(item).lower().strip().lstrip(".")
-            if key in {"svg", "image/svg+xml"}:
+            if key in {"html", "htm", "text/html"}:
+                extensions.add(".html")
+            elif key in {"svg", "image/svg+xml"}:
                 extensions.add(".svg")
             elif key in {"json", "json_sidecar", "sidecar"}:
                 extensions.add(".json")
@@ -613,7 +652,7 @@ class MyHubBrowser:
         message = messages.nth(messages.count() - 1)
         configured = self.cfg.get("selectors", {}).get("attachments", [])
         selectors = list(configured) + [
-            "a[download]", "a[href*='.svg' i]", "a[href*='.json' i]",
+            "a[download]", "a[href*='.svg' i]", "a[href*='.json' i]", "a[href*='.html' i]",
             "a[href*='download' i]", "a[href*='attachment' i]", "a[href*='file' i]",
             "button[aria-label*='download' i]", "button[aria-label*='baixar' i]",
             "button[title*='download' i]", "button[title*='baixar' i]",
@@ -639,10 +678,10 @@ class MyHubBrowser:
                     const text = norm(el.innerText || el.textContent || '');
                     const parentText = norm(el.parentElement?.innerText || '');
                     const spans = [...el.querySelectorAll('span')].map(node => norm(node.innerText || node.textContent || ''));
-                    const fileType = spans.find(value => /^(svg|json|xml)$/i.test(value)) || '';
+                    const fileType = spans.find(value => /^(svg|json|xml|html|htm)$/i.test(value)) || '';
                     const combined = [text, el.getAttribute('aria-label') || '', el.getAttribute('title') || ''].join(' ');
                     const match = combined.match(/[^\s"'<>]+\.(?:svg|json|xml)/i);
-                    const titleSpan = spans.find(value => value && !/^(svg|json|xml)$/i.test(value)) || '';
+                    const titleSpan = spans.find(value => value && !/^(svg|json|xml|html|htm)$/i.test(value)) || '';
                     const versionBadge = spans.find(value => /^v\d+$/i.test(value)) || '';
                     const versionMatch = (versionBadge || text).match(/\bv(\d+)\b/i);
                     const version = versionMatch ? Number(versionMatch[1]) : null;
@@ -690,7 +729,7 @@ class MyHubBrowser:
                 file_type = str(info.get("fileType") or "").lower()
                 looks_like_file = (
                     bool(info.get("filename"))
-                    or file_type in {"svg", "json", "xml"}
+                    or file_type in {"svg", "json", "xml", "html", "htm"}
                     or any(x in label for x in (
                         "download", "baixar", "arquivo", "anexo", "attachment", "file"
                     ))
@@ -717,6 +756,8 @@ class MyHubBrowser:
             raw = path.read_bytes()[:2 * 1024 * 1024]
             sample = raw.decode("utf-8-sig", errors="replace").lstrip("\ufeff \r\n\t")
             # Um SVG válido pode começar por declaração XML ou comentário.
+            if re.search(r"<!doctype\s+html|<html\b", sample[:20000], re.I):
+                return ".html"
             if re.search(r"<svg\b", sample[:20000], re.I):
                 try:
                     root = ET.fromstring(raw.decode("utf-8-sig", errors="strict"))
@@ -738,6 +779,13 @@ class MyHubBrowser:
     def _validate_download(path: Path, extension: str) -> tuple[bool, str]:
         """Não deixa arquivo HTML/erro do servidor passar por SVG/JSON."""
         try:
+            if extension in {".html", ".htm"}:
+                text = path.read_text(encoding="utf-8-sig")
+                if not re.search(r"<!doctype\s+html|<html\b", text, re.I) or not re.search(r"</html>\s*$", text, re.I):
+                    return False, "documento HTML incompleto"
+                if text.lower().count("<script") > text.lower().count("</script>"):
+                    return False, "blocos script HTML desbalanceados"
+                return True, "documento HTML completo; execução não testada"
             if extension == ".svg":
                 root = ET.parse(path).getroot()
                 if root.tag.rsplit("}", 1)[-1].lower() != "svg":
@@ -972,6 +1020,59 @@ class MyHubBrowser:
         return False, last_error
 
     @staticmethod
+    def _clean_myhub_html_preview(source: str) -> str:
+        """Remove somente os scripts auxiliares injetados pelo preview do Canvas."""
+        html = str(source or "").strip()
+        # O Canvas injeta o Tailwind remoto e um bootstrap de sincronização do iframe.
+        html = re.sub(r"<script\b[^>]*src=[\"']https?://myhub\.ia\.br/canvas-vendor/tailwind\.js[\"'][^>]*>\s*</script>", "", html, flags=re.I)
+        def remove_canvas_bootstrap(match):
+            block = match.group(0)
+            return "" if ("canvasSyncFormState" in block or "canvas-frame-ready" in block or "canvas-request-dom" in block) else block
+        html = re.sub(r"<script\b[^>]*>[\s\S]*?</script\s*>", remove_canvas_bootstrap, html, flags=re.I)
+        return html.strip() + "\n"
+
+    def _capture_html_preview(self, locator, info: dict[str, Any], destination: Path,
+                              *, filename: str, index: int) -> tuple[bool, str]:
+        """Abre o cartão HTML do MyHub e recupera o documento pelo iframe srcdoc."""
+        try:
+            locator.click(timeout=5000)
+        except Exception as exc:
+            return False, f"não foi possível abrir o preview HTML: {exc}"
+        card_title = str(info.get("cardTitle") or info.get("title") or "").strip()
+        deadline = time.monotonic() + float(self.cfg.get("timeouts", {}).get("preview_seconds", 5))
+        last_error = "iframe srcdoc do artefato HTML não apareceu"
+        while time.monotonic() < deadline:
+            try:
+                frames = self.page.locator("iframe[srcdoc], iframe[title]")
+                for frame_index in range(frames.count() - 1, -1, -1):
+                    frame = frames.nth(frame_index)
+                    if not frame.is_visible():
+                        continue
+                    title = str(frame.get_attribute("title") or "").strip()
+                    if title and card_title and title.casefold() not in {card_title.casefold(), filename.casefold(), Path(filename).stem.casefold()}:
+                        continue
+                    srcdoc = str(frame.get_attribute("srcdoc") or "")
+                    if not srcdoc:
+                        continue
+                    cleaned = self._clean_myhub_html_preview(srcdoc)
+                    if not re.search(r"<!doctype\s+html|<html\b", cleaned, re.I):
+                        last_error = "srcdoc não contém um documento HTML completo"
+                        continue
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_text(cleaned, encoding="utf-8")
+                    valid, message = self._validate_download(destination, ".html")
+                    if valid:
+                        info["captured_filename"] = destination.name
+                        info["captured_path"] = str(destination)
+                        return True, message
+                    destination.unlink(missing_ok=True)
+                    last_error = message
+            except Exception as exc:
+                last_error = str(exc)
+            self.page.wait_for_timeout(150)
+        return False, last_error
+
+    @staticmethod
     def _safe_download_name(value: str, fallback: str) -> str:
         name = Path(str(value or "").strip().strip('"\'')).name
         name = re.sub(r"[^\w. -]+", "_", name, flags=re.UNICODE).strip(" .")
@@ -1009,11 +1110,13 @@ class MyHubBrowser:
                 filename = self._filename_from_code_element(block)
                 ext = Path(filename).suffix.lower() if filename else ""
                 if ext not in expected:
-                    if language == "svg" and ".svg" in expected:
+                    if language == "html" and ".html" in expected:
+                        ext = ".html"
+                    elif language == "svg" and ".svg" in expected:
                         ext = ".svg"
                     elif language == "json" and ".json" in expected:
                         ext = ".json"
-                    elif language in {"xml", "html"} and ".svg" in expected:
+                    elif language == "xml" and ".svg" in expected:
                         # Painel CODE - XML usado pelo MyHub para exibir um arquivo SVG.
                         ext = ".svg"
                     else:
@@ -1031,7 +1134,7 @@ class MyHubBrowser:
                         button.click(timeout=5000)
                     download = download_info.value
                     suggested = self._safe_download_name(download.suggested_filename or fallback_name, fallback_name)
-                    if Path(suggested).suffix.lower() not in {".svg", ".json", ".xml", ".bin"}:
+                    if Path(suggested).suffix.lower() not in {".svg", ".json", ".xml", ".html", ".htm", ".bin"}:
                         suggested = fallback_name
                     download_dir.mkdir(parents=True, exist_ok=True)
                     destination = download_dir / suggested
@@ -1228,7 +1331,7 @@ class MyHubBrowser:
             identified_ext = Path(filename_hint).suffix.lower() if filename_hint else None
             if not identified_ext:
                 file_type = str(info.get("fileType") or "").lower()
-                type_map = {"svg": ".svg", "json": ".json", "xml": ".xml"}
+                type_map = {"svg": ".svg", "json": ".json", "xml": ".xml", "html": ".html", "htm": ".html"}
                 identified_ext = type_map.get(file_type) or next(
                     (ext for ext in sorted(expected) if ext[1:] in label), None
                 )
@@ -1249,7 +1352,7 @@ class MyHubBrowser:
                 next(iter(missing)) if len(missing) == 1
                 else (next(iter(expected)) if len(expected) == 1 else ".bin")
             )
-            if not file_name or Path(file_name).suffix.lower() not in {".svg", ".json", ".xml", ".bin"}:
+            if not file_name or Path(file_name).suffix.lower() not in {".svg", ".json", ".xml", ".html", ".htm", ".bin"}:
                 # Nome provisório: o preview normalmente revela o id interno e
                 # substituiremos este nome pelo id após extrair o XML completo.
                 title_hint = str(info.get("cardTitle") or info.get("title") or "").strip()
@@ -1264,15 +1367,20 @@ class MyHubBrowser:
 
             # Os cartões apresentados pelo MyHub como botões com nome de arquivo
             # abrem um painel de preview com iframe/srcdoc; não disparam Download.
-            is_preview_card = (
-                str(info.get("tag", "")).lower() == "button"
-                and (str(info.get("fileType") or "").lower() == "svg" or Path(file_name).suffix.lower() == ".svg")
-                and not href and not info.get("download")
-            )
+            card_type = str(info.get("fileType") or "").lower()
+            is_html_preview = (card_type in {"html", "htm"} or Path(file_name).suffix.lower() in {".html", ".htm"})
+            is_svg_preview = (card_type == "svg" or Path(file_name).suffix.lower() == ".svg")
+            is_preview_card = (str(info.get("tag", "")).lower() == "button"
+                               and (is_svg_preview or is_html_preview) and not href and not info.get("download"))
             if is_preview_card:
-                ok, validation_message = self._capture_svg_preview(
-                    locator, info, destination, filename=file_name, index=index
-                )
+                if is_html_preview:
+                    ok, validation_message = self._capture_html_preview(
+                        locator, info, destination.with_suffix(".html"), filename=file_name, index=index
+                    )
+                else:
+                    ok, validation_message = self._capture_svg_preview(
+                        locator, info, destination, filename=file_name, index=index
+                    )
                 if ok:
                     captured_path = Path(str(info.get("captured_path") or destination))
                     captured_name = str(info.get("captured_filename") or captured_path.name)
@@ -1280,7 +1388,9 @@ class MyHubBrowser:
                     destination = captured_path
                     file_name = captured_name
                     try:
-                        canonical = ET.canonicalize(xml_data=destination.read_text(encoding="utf-8"), strip_text=True)
+                        raw_content = destination.read_text(encoding="utf-8")
+                        canonical = (ET.canonicalize(xml_data=raw_content, strip_text=True)
+                                     if destination.suffix.lower() == ".svg" else re.sub(r"\s+", " ", raw_content).strip())
                     except Exception:
                         canonical = destination.read_text(encoding="utf-8").strip()
                     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -1292,11 +1402,12 @@ class MyHubBrowser:
                         seen_files.add(digest)
                         saved.append({"filename": destination.name, "path": str(destination),
                                       "source": "myhub_preview", "url": ""})
-                        missing.discard(".svg")
+                        captured_ext = destination.suffix.lower()
+                        missing.discard(captured_ext)
                         attempts.append({"candidate": index, "result": "preview_captured",
-                                         "filename": destination.name, "detected_extension": ".svg",
+                                         "filename": destination.name, "detected_extension": captured_ext,
                                          "validation": validation_message})
-                        logging.info("SVG do preview do MyHub capturado: %s", destination.name)
+                        logging.info("Artefato do preview do MyHub capturado: %s", destination.name)
                 else:
                     # Algumas versões do MyHub abrem um painel CODE - XML sem iframe.
                     # Captura o aside criado depois do clique e tenta o Download do bloco.
@@ -1346,7 +1457,7 @@ class MyHubBrowser:
                 download = download_info.value
                 suggested = download.suggested_filename or file_name
                 suggested = re.sub(r"[^\w. -]+", "_", Path(suggested).name, flags=re.UNICODE).strip(" .")
-                if not suggested or Path(suggested).suffix.lower() not in {".svg", ".json", ".xml", ".bin"}:
+                if not suggested or Path(suggested).suffix.lower() not in {".svg", ".json", ".xml", ".html", ".htm", ".bin"}:
                     suggested = f"anexo_{index:02d}{hint_ext}"
                 destination = download_dir / suggested
                 counter = 2
@@ -1415,8 +1526,109 @@ class MyHubBrowser:
         diagnostics.extend({"download_attempt": item} for item in attempts)
         return saved, diagnostics
 
+    def _upload_input_files(self, files: list[str | Path] | None) -> list[str]:
+        """Anexa arquivos locais ao chat atual usando o input de upload do MyHub.
+
+        O Bridge nao tenta contornar a interface: usa input[type=file] exposto pela
+        pagina ou seletores explicitamente configurados em config.json.
+        """
+        if not files:
+            return []
+        paths: list[str] = []
+        allowed = {".md", ".txt", ".html", ".htm", ".json", ".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp"}
+        total = 0
+        for raw in files:
+            path = Path(raw).expanduser().resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"Arquivo de referencia nao encontrado: {path}")
+            if path.suffix.lower() not in allowed:
+                raise ValueError(f"Tipo de arquivo nao permitido para referencia: {path.name}")
+            size = path.stat().st_size
+            if size > 12 * 1024 * 1024:
+                raise ValueError(f"Arquivo de referencia excede 12 MB: {path.name}")
+            total += size
+            paths.append(str(path))
+        if len(paths) > 10 or total > 30 * 1024 * 1024:
+            raise ValueError("Limite de anexos excedido: maximo 10 arquivos e 30 MB por solicitacao.")
+
+        selectors = self.cfg.get("selectors", {})
+        candidates = list(selectors.get("file_input", [])) + ["input[type='file']"]
+        locator = None
+        for selector in candidates:
+            try:
+                item = self.page.locator(selector).first
+                if item.count():
+                    locator = item
+                    break
+            except Exception:
+                continue
+        if locator is None:
+            attach_candidates = list(selectors.get("attach_button", [])) + [
+                'button[aria-label*="anexar" i]', 'button[title*="anexar" i]',
+                'button[aria-label*="attach" i]', 'button[title*="attach" i]',
+                'button:has-text("Anexar")', 'button:has-text("Attach")',
+            ]
+            button = self.visible(attach_candidates)
+            if button:
+                button.click(timeout=5000)
+                self.page.wait_for_timeout(250)
+                for selector in candidates:
+                    try:
+                        item = self.page.locator(selector).first
+                        if item.count():
+                            locator = item
+                            break
+                    except Exception:
+                        continue
+        if locator is None:
+            raise RuntimeError(
+                "O MyHub nao apresentou input de upload. Configure selectors.file_input/attach_button "
+                "em config.json apos identificar o controle de anexos da interface. Nenhum prompt foi enviado."
+            )
+        try:
+            supports_multiple = locator.get_attribute("multiple") is not None
+        except Exception:
+            supports_multiple = False
+        def wait_until_filename_is_visible(file_path: str, timeout_ms: int = 20000) -> None:
+            """Confirma que o nome do arquivo apareceu na interface do chat.
+
+            set_input_files() apenas preenche o input do navegador; isso nao prova
+            que o MyHub concluiu o upload. Nao enviamos o prompt sem essa evidencia.
+            """
+            target = Path(file_path)
+            deadline = time.monotonic() + timeout_ms / 1000
+            last_text = ""
+            while time.monotonic() < deadline:
+                try:
+                    last_text = self.page.locator("body").inner_text(timeout=1500)
+                except Exception:
+                    last_text = ""
+                normalized = last_text.casefold()
+                if target.name.casefold() in normalized or target.stem.casefold() in normalized:
+                    return
+                self.page.wait_for_timeout(300)
+            raise RuntimeError(
+                f"O navegador selecionou {target.name}, mas o MyHub nao confirmou o anexo "
+                "na interface. O prompt NAO sera enviado. Verifique o controle de upload "
+                "e configure selectors.file_input/attach_button se necessario."
+            )
+
+        if supports_multiple:
+            locator.set_input_files(paths, timeout=15000)
+            for file_path in paths:
+                wait_until_filename_is_visible(file_path)
+        else:
+            # Inputs sem atributo multiple precisam ser processados um a um.
+            # Aguarda cada nome aparecer antes de substituir a selecao do input.
+            for file_path in paths:
+                locator.set_input_files(file_path, timeout=15000)
+                wait_until_filename_is_visible(file_path)
+        logging.info("MyHub confirmou na interface os anexos: %s", ", ".join(Path(x).name for x in paths))
+        return paths
+
     def send_and_collect_capture(self, prompt: str, *, expected_outputs: list[str] | None = None,
-                                 download_dir: Path | None = None, force_all_downloads: bool = False) -> dict[str, Any]:
+                                 download_dir: Path | None = None, force_all_downloads: bool = False,
+                                 attachments: list[str | Path] | None = None) -> dict[str, Any]:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Prompt vazio.")
 
@@ -1435,6 +1647,10 @@ class MyHubBrowser:
         except Exception:
             logging.debug("Não havia painel lateral anterior para fechar.")
 
+        uploaded = self._upload_input_files(attachments)
+        if uploaded:
+            logging.info("%d referencia(s) preparada(s) para o prompt.", len(uploaded))
+
         box = self.composer()
         before_count = self._assistant_messages().count()
         previous = self.assistant_text()
@@ -1451,14 +1667,28 @@ class MyHubBrowser:
             'button:has-text("Enviar")', 'button:has-text("Send")',
         ]
         button = self.visible(send_candidates)
-        if button and button.is_enabled():
+        if button:
+            # O MyHub pode manter Enviar desabilitado enquanto processa anexos.
+            # Aguarda o estado habilitado em vez de pressionar Enter e inserir
+            # acidentalmente uma quebra de linha no prompt.
+            deadline_send = time.monotonic() + 30
+            while time.monotonic() < deadline_send and not button.is_enabled():
+                self.page.wait_for_timeout(300)
+            if not button.is_enabled():
+                raise RuntimeError(
+                    "O prompt foi preenchido, mas o botao Enviar continuou desabilitado "
+                    "por 30 segundos. A mensagem NAO foi enviada. Confira se os anexos "
+                    "terminaram de carregar no MyHub."
+                )
             button.click()
         elif self.cfg["send"].get("keyboard", "Enter") == "Control+Enter":
             box.press("Control+Enter")
         else:
+            # Enter so e usado como fallback quando nenhum botao de envio foi
+            # localizado; nunca quando o botao existe, mas esta desabilitado.
             box.press("Enter")
 
-        logging.info("Prompt enviado; aguardando resposta.")
+        logging.info("Acao de envio acionada; aguardando resposta do MyHub.")
         deadline = time.monotonic() + int(self.cfg["timeouts"]["response_seconds"])
         stable_seconds = float(self.cfg["timeouts"]["stable_seconds"])
         last_signature = ""
