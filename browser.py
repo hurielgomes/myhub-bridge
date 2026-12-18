@@ -528,7 +528,12 @@ class MyHubBrowser:
         """Seleciona e confirma o modelo no menu real do MyHub; não envia silenciosamente no modelo errado."""
         if not model_name:
             return
-        variants = self._model_text_variants(str(model_name))
+        original_model_name = str(model_name).strip()
+        variants = [original_model_name]
+
+        for variant in self._model_text_variants(original_model_name):
+            if variant.casefold() not in [v.casefold() for v in variants]:
+                variants.append(variant)
         trigger = self._current_model_trigger()
         if trigger:
             try:
@@ -565,31 +570,69 @@ class MyHubBrowser:
             search.fill(variants[0])
             self.page.wait_for_timeout(700)
 
+
         option = None
-        for variant in variants:
-            # Primeiro tenta os papéis semânticos; depois, texto exato no menu.
-            for role in ("option", "menuitem"):
-                try:
-                    loc = self.page.get_by_role(role, name=variant, exact=True).last
-                    if loc.count() and loc.is_visible():
-                        option = loc
-                        break
-                except Exception:
-                    pass
-            if option:
-                break
-            try:
-                loc = self.page.get_by_text(variant, exact=True).last
-                if loc.count() and loc.is_visible():
-                    option = loc
-                    break
-            except Exception:
-                pass
-            templates = model_cfg.get("option_selectors", [])
-            if templates:
-                option = self.visible([x.replace("{model}", variant) for x in templates])
+
+        # Primeiro tenta o identificador exclusivo do modelo.
+        # É mais confiável do que procurar pelo texto exibido.
+        try:
+            nitro_option = self.page.locator(
+                '[id="model-option-MYHUB_NITRO"]'
+            )
+
+            if nitro_option.count() and nitro_option.is_visible():
+                option = nitro_option
+                logging.info("Modelo localizado pelo ID: MYHUB_NITRO")
+
+        except Exception:
+            logging.exception("Falha ao localizar MyHUB Nitro pelo ID")
+
+        # Fallback para os demais modelos.
+        if not option:
+            for variant in variants:
+                for role in ("option", "menuitem"):
+                    try:
+                        loc = self.page.get_by_role(
+                            role,
+                            name=variant,
+                            exact=True
+                        ).last
+
+                        if loc.count() and loc.is_visible():
+                            option = loc
+                            break
+
+                    except Exception:
+                        pass
+
                 if option:
                     break
+
+                try:
+                    loc = self.page.get_by_text(
+                        variant,
+                        exact=True
+                    ).last
+
+                    if loc.count() and loc.is_visible():
+                        option = loc
+
+                except Exception:
+                    pass
+
+                if option:
+                    break
+
+                templates = model_cfg.get("option_selectors", [])
+
+                if templates:
+                    option = self.visible([
+                        x.replace("{model}", variant)
+                        for x in templates
+                    ])
+
+                    if option:
+                        break
         if not option:
             raise RuntimeError(
                 f"O menu do MyHub abriu, mas não encontrei o modelo '{model_name}'. "
