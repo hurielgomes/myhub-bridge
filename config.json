@@ -8,8 +8,9 @@
     }
   },
   "timeouts": {
-    "response_seconds": 240,
-    "stable_seconds": 3
+    "response_seconds": 420,
+    "stable_seconds": 3,
+    "html_completion_grace_seconds": 150
   },
   "send": {
     "keyboard": "Enter"

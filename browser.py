@@ -528,12 +528,7 @@ class MyHubBrowser:
         """Seleciona e confirma o modelo no menu real do MyHub; não envia silenciosamente no modelo errado."""
         if not model_name:
             return
-        original_model_name = str(model_name).strip()
-        variants = [original_model_name]
-
-        for variant in self._model_text_variants(original_model_name):
-            if variant.casefold() not in [v.casefold() for v in variants]:
-                variants.append(variant)
+        variants = self._model_text_variants(str(model_name))
         trigger = self._current_model_trigger()
         if trigger:
             try:
@@ -570,69 +565,31 @@ class MyHubBrowser:
             search.fill(variants[0])
             self.page.wait_for_timeout(700)
 
-
         option = None
-
-        # Primeiro tenta o identificador exclusivo do modelo.
-        # É mais confiável do que procurar pelo texto exibido.
-        try:
-            nitro_option = self.page.locator(
-                '[id="model-option-MYHUB_NITRO"]'
-            )
-
-            if nitro_option.count() and nitro_option.is_visible():
-                option = nitro_option
-                logging.info("Modelo localizado pelo ID: MYHUB_NITRO")
-
-        except Exception:
-            logging.exception("Falha ao localizar MyHUB Nitro pelo ID")
-
-        # Fallback para os demais modelos.
-        if not option:
-            for variant in variants:
-                for role in ("option", "menuitem"):
-                    try:
-                        loc = self.page.get_by_role(
-                            role,
-                            name=variant,
-                            exact=True
-                        ).last
-
-                        if loc.count() and loc.is_visible():
-                            option = loc
-                            break
-
-                    except Exception:
-                        pass
-
-                if option:
-                    break
-
+        for variant in variants:
+            # Primeiro tenta os papéis semânticos; depois, texto exato no menu.
+            for role in ("option", "menuitem"):
                 try:
-                    loc = self.page.get_by_text(
-                        variant,
-                        exact=True
-                    ).last
-
+                    loc = self.page.get_by_role(role, name=variant, exact=True).last
                     if loc.count() and loc.is_visible():
                         option = loc
-
+                        break
                 except Exception:
                     pass
-
+            if option:
+                break
+            try:
+                loc = self.page.get_by_text(variant, exact=True).last
+                if loc.count() and loc.is_visible():
+                    option = loc
+                    break
+            except Exception:
+                pass
+            templates = model_cfg.get("option_selectors", [])
+            if templates:
+                option = self.visible([x.replace("{model}", variant) for x in templates])
                 if option:
                     break
-
-                templates = model_cfg.get("option_selectors", [])
-
-                if templates:
-                    option = self.visible([
-                        x.replace("{model}", variant)
-                        for x in templates
-                    ])
-
-                    if option:
-                        break
         if not option:
             raise RuntimeError(
                 f"O menu do MyHub abriu, mas não encontrei o modelo '{model_name}'. "
@@ -1790,6 +1747,15 @@ class MyHubBrowser:
                                       and bool(effective_blocks or capture.get("has_attachment") or announces_code))
                     artifact_grace = float(self.cfg.get("timeouts", {}).get("artifact_completion_grace_seconds", 15))
                     if incomplete_svg and time.monotonic() - stable_at < artifact_grace:
+                        continue
+                    # Modelos que "pensam"/leem anexos (ex.: MyHub Nitro) ficam parados sem texto novo e sem botao
+                    # de parar; se o pedido espera HTML e ainda nao ha cartao nem bloco HTML, continua esperando.
+                    has_html_payload = bool(capture.get("has_attachment")) or bool(re.search(r"<!doctype\s+html|<html\b", current, re.I)) or any(
+                        str(item.get("language", "")).lower() in {"html", "htm"}
+                        or re.search(r"<!doctype\s+html|<html\b", str(item.get("content", ""))[:20000], re.I)
+                        for item in effective_blocks)
+                    html_grace = float(self.cfg.get("timeouts", {}).get("html_completion_grace_seconds", 150))
+                    if ".html" in expected_exts and not has_html_payload and time.monotonic() - stable_at < html_grace:
                         continue
                     break
         else:
